@@ -112,6 +112,7 @@ for (const ddl of [
   `ALTER TABLE events ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE events ADD COLUMN last_retry INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE events ADD COLUMN ref_id TEXT`,
+  `ALTER TABLE events ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0`,
 ]) {
   try { db.exec(ddl); } catch (_e) { /* колонка уже есть */ }
 }
@@ -124,8 +125,8 @@ const stmtCreateUser     = db.prepare(`INSERT INTO users (id,secret_hash,created
 const stmtTouchUser      = db.prepare(`UPDATE users SET last_seen=? WHERE id=?`);
 
 const stmtInsertEvent    = db.prepare(`INSERT INTO events (recipient_id,type,payload,ref_id,created_at) VALUES (?,?,?,?,?)`);
-const stmtGetEvents      = db.prepare(`SELECT * FROM events WHERE recipient_id=? ORDER BY created_at ASC LIMIT 2000`);
-const stmtGetEventsSince = db.prepare(`SELECT * FROM events WHERE recipient_id=? AND id>? ORDER BY id ASC LIMIT 2000`);
+const stmtGetEvents      = db.prepare(`SELECT * FROM events WHERE recipient_id=? AND delivered=0 ORDER BY created_at ASC LIMIT 2000`);
+const stmtGetEventsSince = db.prepare(`SELECT * FROM events WHERE recipient_id=? AND delivered=0 AND id>? ORDER BY id ASC LIMIT 2000`);
 const stmtDeleteEvent    = db.prepare(`DELETE FROM events WHERE id=?`);
 const stmtGetEventById   = db.prepare(`SELECT * FROM events WHERE id=?`);
 const stmtCountEvents    = db.prepare(`SELECT COUNT(*) AS cnt FROM events WHERE recipient_id=?`);
@@ -140,11 +141,12 @@ const stmtAckMsg         = db.prepare(`
   WHERE recipient_id=? AND type='incoming-msg' AND ref_id=? LIMIT 1
 `);
 const stmtGetPending     = db.prepare(`
-  SELECT * FROM events WHERE recipient_id=? AND last_retry<? AND retry_count<10
+  SELECT * FROM events WHERE recipient_id=? AND last_retry<? AND retry_count<10 AND delivered=0
   ORDER BY created_at ASC LIMIT 50
 `);
 const stmtUpdateRetry    = db.prepare(`UPDATE events SET retry_count=retry_count+1, last_retry=? WHERE id=?`);
-const stmtPendingUsers   = db.prepare(`SELECT DISTINCT recipient_id FROM events WHERE last_retry<? AND retry_count<10`);
+const stmtMarkDelivered  = db.prepare(`UPDATE events SET delivered=1 WHERE id=?`);
+const stmtPendingUsers   = db.prepare(`SELECT DISTINCT recipient_id FROM events WHERE last_retry<? AND retry_count<10 AND delivered=0`);
 const stmtCleanupEvents  = db.prepare(`DELETE FROM events WHERE created_at<?`);
 const stmtDeleteRefEvents= db.prepare(`DELETE FROM events WHERE recipient_id=? AND type='file-available' AND ref_id=?`);
 
@@ -595,7 +597,8 @@ wss.on('connection', (ws, req) => {
 
       await enqueueChunkWrite(fileId, async () => {
         const tx = db.transaction((rows) => {
-          for (const row of rows) stmtInsertChunk.run(fileId, row.index, row.data, Date.now());
+          // BLOB вместо base64-текста: экономит ~25% места и ускоряет чтение.
+          for (const row of rows) stmtInsertChunk.run(fileId, row.index, Buffer.from(row.data, 'base64'), Date.now());
         });
         tx(clean);
       });
@@ -604,13 +607,6 @@ wss.on('connection', (ws, req) => {
       const receivedCount = cnt ? cnt.cnt : 0;
 
       if (receivedCount < header.total_chunks) {
-        const fetchers = activeFetchers.get(fileId);
-        if (fetchers) {
-          for (const c of clean) {
-            const msg = { type: 'file-data-chunk', fileId, index: c.index, total: header.total_chunks, data: c.data };
-            for (const fws of fetchers) if (fws.readyState === WebSocket.OPEN) send(fws, msg);
-          }
-        }
         const recipientWs = peers.get(header.recipient_id);
         if (recipientWs && recipientWs.readyState === WebSocket.OPEN) {
           send(recipientWs, {
@@ -629,26 +625,44 @@ wss.on('connection', (ws, req) => {
     if (data.type === 'fetch-file') {
       const fileId = String(data.fileId || '');
       const fromIndex = Number.isInteger(data.fromIndex) ? Math.max(0, data.fromIndex) : 0;
+      const limit = Number.isInteger(data.limit) ? Math.max(1, Math.min(16, data.limit)) : 8;
       const header = stmtGetHeader.get(fileId);
       if (!header) { send(ws, { type: 'file-fetch-error', fileId, msg: 'File not found' }); return; }
       if (header.recipient_id !== myId) { send(ws, { type: 'file-fetch-error', fileId, msg: 'Access denied' }); return; }
 
-      if (!activeFetchers.has(fileId)) activeFetchers.set(fileId, new Set());
-      activeFetchers.get(fileId).add(ws);
+      // Оконная отдача: ровно limit чанков за запрос. Клиент сам просит следующее
+      // окно — это даёт backpressure и не выплёвывает 200-МБ файл одним залпом.
+      const rows = db.prepare(
+        `SELECT chunk_index, data FROM file_chunks WHERE file_id=? AND chunk_index>=? ORDER BY chunk_index ASC LIMIT ?`
+      ).all(fileId, fromIndex, limit);
+      const cnt = stmtCountChunks.get(fileId);
+      const chunksReady = cnt ? cnt.cnt : 0;
 
-      const chunks = stmtGetChunks.all(fileId);
       send(ws, {
         type: 'file-data-header', fileId,
         senderId: header.sender_id, name: header.name, size: header.size,
         mimeType: header.mime_type, totalChunks: header.total_chunks,
         caption: header.caption || '', thumb: '', ts: header.ts,
-        fromIndex, chunksReady: chunks.length
+        fromIndex, chunksReady
       });
-      for (const chunk of chunks) {
-        if (chunk.chunk_index >= fromIndex) {
-          send(ws, { type: 'file-data-chunk', fileId, index: chunk.chunk_index, data: chunk.data });
-        }
+      let lastIndex = fromIndex - 1;
+      for (const chunk of rows) {
+        // better-sqlite3 отдаёт Buffer, node:sqlite — Uint8Array.
+        const raw = chunk.data;
+        const b64 = Buffer.isBuffer(raw)
+          ? raw.toString('base64')
+          : (raw instanceof Uint8Array
+            ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('base64')
+            : String(raw || ''));
+        send(ws, { type: 'file-data-chunk', fileId, index: chunk.chunk_index, total: header.total_chunks, data: b64 });
+        lastIndex = chunk.chunk_index;
       }
+      const nextIndex = rows.length ? lastIndex + 1 : fromIndex;
+      send(ws, {
+        type: 'file-data-end', fileId, nextIndex,
+        totalChunks: header.total_chunks, chunksReady,
+        done: nextIndex >= header.total_chunks
+      });
       return;
     }
 
@@ -686,8 +700,15 @@ wss.on('connection', (ws, req) => {
       const target = String(data.target || '').toLowerCase();
       const msgId = String(data.msgId || '');
       const payload = data.payload;
-      if (!ID_RE.test(target) || !msgId || typeof payload !== 'string') return;
-      if (payload.length > MAX_PAYLOAD - 1024) { send(ws, { type: 'error', msg: 'payload-too-large' }); return; }
+      if (!msgId || typeof payload !== 'string') return;
+      if (!ID_RE.test(target)) {
+        send(ws, { type: 'msg-rejected', msgId, reason: 'bad-target' });
+        return;
+      }
+      if (payload.length > MAX_PAYLOAD - 1024) {
+        send(ws, { type: 'msg-rejected', msgId, reason: 'payload-too-large' });
+        return;
+      }
 
       if (data.ephemeral) {
         const targetWs = peers.get(target);
@@ -697,6 +718,9 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
+      // Событие сначала durable-записывается в SQLite, и только потом
+      // подтверждаем отправителю. Клиент убирает сообщение из outbox ТОЛЬКО
+      // после msg-accepted — это и есть гарантия, что оно не потеряется.
       const eventId = enqueueEvent(target, 'incoming-msg', { from: myId, msgId, payload }, msgId);
       const targetWs = peers.get(target);
       if (targetWs && targetWs.readyState === WebSocket.OPEN) {
@@ -705,6 +729,7 @@ wss.on('connection', (ws, req) => {
       } else {
         sendPush(target, `💬 ${myId}`);
       }
+      send(ws, { type: 'msg-accepted', msgId, eventId, ts: Date.now() });
       return;
     }
 
@@ -747,6 +772,10 @@ wss.on('connection', (ws, req) => {
             stmtUpdateRetry.run(Date.now(), deliveredEventId);
           }
         }
+        // Событие НЕ удаляем: запись нужна, чтобы позже доставить ack-msg
+        // (прочитано) отправителю. Помечаем «доставлено» и больше не шлём.
+        stmtMarkDelivered.run(id);
+        return;
       }
       stmtDeleteEvent.run(id);
       return;
