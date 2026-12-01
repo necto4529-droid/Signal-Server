@@ -65,7 +65,8 @@ db.exec(`
     id          TEXT PRIMARY KEY,
     secret_hash TEXT NOT NULL,
     created_at  INTEGER NOT NULL,
-    last_seen   INTEGER NOT NULL
+    last_seen   INTEGER NOT NULL,
+    last_seen_visible INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE TABLE IF NOT EXISTS events (
@@ -113,6 +114,7 @@ for (const ddl of [
   `ALTER TABLE events ADD COLUMN last_retry INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE events ADD COLUMN ref_id TEXT`,
   `ALTER TABLE events ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN last_seen_visible INTEGER NOT NULL DEFAULT 0`,
 ]) {
   try { db.exec(ddl); } catch (_e) { /* колонка уже есть */ }
 }
@@ -121,8 +123,9 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_events_ref ON events (recipient_id, type
 
 // ─── Подготовленные запросы ──────────────────────────────────────────────────
 const stmtGetUser        = db.prepare(`SELECT * FROM users WHERE id=?`);
-const stmtCreateUser     = db.prepare(`INSERT INTO users (id,secret_hash,created_at,last_seen) VALUES (?,?,?,?)`);
+const stmtCreateUser     = db.prepare(`INSERT INTO users (id,secret_hash,created_at,last_seen,last_seen_visible) VALUES (?,?,?,?,?)`);
 const stmtTouchUser      = db.prepare(`UPDATE users SET last_seen=? WHERE id=?`);
+const stmtSetVisibility  = db.prepare(`UPDATE users SET last_seen_visible=? WHERE id=?`);
 
 const stmtInsertEvent    = db.prepare(`INSERT INTO events (recipient_id,type,payload,ref_id,created_at) VALUES (?,?,?,?,?)`);
 const stmtGetEvents      = db.prepare(`SELECT * FROM events WHERE recipient_id=? AND delivered=0 ORDER BY created_at ASC LIMIT 2000`);
@@ -250,9 +253,32 @@ function send(ws, obj) {
   }
 }
 
-function notifyPresence(peerId, isOnline) {
+function isUserOnline(id) {
+  const w = peers.get(id);
+  return !!w && !w._hidden;
+}
+
+// Единый формат presence: серверное время последнего выхода + серверное «сейчас».
+// Клиент считает возраст по серверным часам, поэтому расхождение часов
+// телефона и сервера больше не даёт «24 минуты → 40 минут».
+function presencePayload(peerId, isOnline, at) {
+  const now = at || Date.now();
+  const row = stmtGetUser.get(peerId);
+  const lastSeen = isOnline ? now : (row ? row.last_seen : now);
+  const visible = !!(row && row.last_seen_visible);
+  return { type: 'presence', peerId, online: !!isOnline, lastSeen: visible ? lastSeen : null, now };
+}
+
+function presenceReply(peerId) {
+  const online = isUserOnline(peerId);
+  const p = presencePayload(peerId, online);
+  return { type: 'presence-reply', target: peerId, online: p.online, lastSeen: p.lastSeen, now: p.now };
+}
+
+function notifyPresence(peerId, isOnline, at) {
+  const payload = presencePayload(peerId, isOnline, at);
   for (const [ws, subs] of presenceSubs) {
-    if (subs.has(peerId)) send(ws, { type: 'presence', peerId, online: isOnline });
+    if (subs.has(peerId)) send(ws, payload);
   }
 }
 
@@ -360,13 +386,16 @@ function authenticate(data) {
 
   const hash = sha256(secret);
   const now = Date.now();
+  const hasVis = typeof data.lastSeenVisible === 'boolean';
+  const vis = data.lastSeenVisible === true ? 1 : 0;
   const row = stmtGetUser.get(id);
   if (!row) {
-    stmtCreateUser.run(id, hash, now, now);
+    stmtCreateUser.run(id, hash, now, now, vis);
     return { ok: true, id, isNew: true };
   }
   if (!safeEqualHex(row.secret_hash, hash)) return { ok: false, reason: 'secret-mismatch' };
   stmtTouchUser.run(now, id);
+  if (hasVis) stmtSetVisibility.run(vis, id);
   return { ok: true, id, isNew: false };
 }
 
@@ -480,6 +509,8 @@ wss.on('connection', (ws, req) => {
         try { old.close(1000, 'New session started'); } catch (_e) {}
       }
       myId = result.id;
+      ws._hidden = false;
+      ws._hiddenAt = null;
       peers.set(myId, ws);
       send(ws, { type: 'registered', isNew: !!result.isNew });
       notifyPresence(myId, true);
@@ -508,6 +539,36 @@ wss.on('connection', (ws, req) => {
     }
 
     // ── Presence ────────────────────────────────────────────────────────────
+    if (data.type === 'presence-visibility') {
+      // Пользователь разрешил/запретил показывать его «был в сети».
+      stmtSetVisibility.run(data.visible === true ? 1 : 0, myId);
+      return;
+    }
+
+    if (data.type === 'presence-hide') {
+      // Приложение свёрнуто/закрыто: фиксируем точное серверное время выхода
+      // сразу, не дожидаясь, пока WebView закроет сокет (это до минуты).
+      if (myId) {
+        const now = Date.now();
+        ws._hidden = true;
+        ws._hiddenAt = now;
+        stmtTouchUser.run(now, myId);
+        notifyPresence(myId, false, now);
+      }
+      return;
+    }
+
+    if (data.type === 'presence-show') {
+      if (myId) {
+        const now = Date.now();
+        ws._hidden = false;
+        ws._hiddenAt = null;
+        stmtTouchUser.run(now, myId);
+        notifyPresence(myId, true, now);
+      }
+      return;
+    }
+
     if (data.type === 'presence-subscribe') {
       const ids = Array.isArray(data.ids) ? data.ids : [];
       const subs = new Set();
@@ -518,7 +579,7 @@ wss.on('connection', (ws, req) => {
       presenceSubs.set(ws, subs);
       for (const id of subs) {
         if (id === myId) continue;
-        send(ws, { type: 'presence-reply', target: id, online: peers.has(id) });
+        send(ws, presenceReply(id));
       }
       return;
     }
@@ -526,7 +587,7 @@ wss.on('connection', (ws, req) => {
     if (data.type === 'query-presence') {
       const target = String(data.target || '').toLowerCase();
       if (!ID_RE.test(target)) return;
-      send(ws, { type: 'presence-reply', target, online: peers.has(target) });
+      send(ws, presenceReply(target));
       return;
     }
 
@@ -822,8 +883,13 @@ wss.on('connection', (ws, req) => {
 
     if (myId) {
       if (peers.get(myId) === ws) {
+        const now = Date.now();
+        // Если приложение уже скрылось — сохраняем ИМЕННО время скрытия,
+        // а не время, когда WebView наконец закрыл сокет (оно может быть позже).
+        const at = (ws._hidden && ws._hiddenAt) ? ws._hiddenAt : now;
         peers.delete(myId);
-        notifyPresence(myId, false);
+        try { stmtTouchUser.run(at, myId); } catch (_e) {}
+        notifyPresence(myId, false, at);
       }
     }
   });
