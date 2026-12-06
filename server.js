@@ -36,7 +36,7 @@ const SELF_PING_ENABLED = process.env.SELF_PING !== '0';
 
 const MAX_PAYLOAD = Number(process.env.MAX_PAYLOAD || 8 * 1024 * 1024); // 8 МБ
 const MAX_CONNS_PER_IP = Number(process.env.MAX_CONNS_PER_IP || 8);
-const RATE_LIMIT_PER_SEC = Number(process.env.RATE_LIMIT || 30);
+const RATE_LIMIT_PER_SEC = Number(process.env.RATE_LIMIT || 120);
 const EVENT_TTL_MS = Number(process.env.EVENT_TTL_DAYS || 30) * 24 * 60 * 60 * 1000;
 const MAX_EVENTS_PER_USER = Number(process.env.MAX_EVENTS_PER_USER || 1000);
 const FILE_TTL_MS = Number(process.env.FILE_TTL_DAYS || 7) * 24 * 60 * 60 * 1000;
