@@ -36,7 +36,7 @@ const SELF_PING_ENABLED = process.env.SELF_PING !== '0';
 
 const MAX_PAYLOAD = Number(process.env.MAX_PAYLOAD || 8 * 1024 * 1024); // 8 МБ
 const MAX_CONNS_PER_IP = Number(process.env.MAX_CONNS_PER_IP || 8);
-const RATE_LIMIT_PER_SEC = Number(process.env.RATE_LIMIT || 120);
+const RATE_LIMIT_PER_SEC = Number(process.env.RATE_LIMIT || 30);
 const EVENT_TTL_MS = Number(process.env.EVENT_TTL_DAYS || 30) * 24 * 60 * 60 * 1000;
 const MAX_EVENTS_PER_USER = Number(process.env.MAX_EVENTS_PER_USER || 1000);
 const FILE_TTL_MS = Number(process.env.FILE_TTL_DAYS || 7) * 24 * 60 * 60 * 1000;
@@ -48,6 +48,10 @@ const MAX_NAME_LEN = 8192;
 const RETRY_INTERVAL_MS = 30_000;
 const PING_INTERVAL = 60_000;
 const PONG_TIMEOUT = 40_000;
+
+function serverAudit(event, details = {}) {
+  try { console.log('[AUDIT]', JSON.stringify({ ts: new Date().toISOString(), event, ...details })); } catch (_) {}
+}
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{2,39}$/;
 const FILE_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
@@ -144,17 +148,17 @@ const stmtAckMsg         = db.prepare(`
   WHERE recipient_id=? AND type='incoming-msg' AND ref_id=? LIMIT 1
 `);
 const stmtGetPending     = db.prepare(`
-  SELECT * FROM events WHERE recipient_id=? AND last_retry<? AND retry_count<10 AND delivered=0
+  SELECT * FROM events WHERE recipient_id=? AND last_retry<? AND delivered=0
   ORDER BY created_at ASC LIMIT 50
 `);
 const stmtUpdateRetry    = db.prepare(`UPDATE events SET retry_count=retry_count+1, last_retry=? WHERE id=?`);
 const stmtMarkDelivered  = db.prepare(`UPDATE events SET delivered=1 WHERE id=?`);
-const stmtPendingUsers   = db.prepare(`SELECT DISTINCT recipient_id FROM events WHERE last_retry<? AND retry_count<10 AND delivered=0`);
+const stmtPendingUsers   = db.prepare(`SELECT DISTINCT recipient_id FROM events WHERE last_retry<? AND delivered=0`);
 const stmtCleanupEvents  = db.prepare(`DELETE FROM events WHERE created_at<?`);
 const stmtDeleteRefEvents= db.prepare(`DELETE FROM events WHERE recipient_id=? AND type='file-available' AND ref_id=?`);
 
 const stmtInsertHeader   = db.prepare(`
-  INSERT OR REPLACE INTO file_headers
+  INSERT INTO file_headers
     (file_id, sender_id, recipient_id, name, size, mime_type, total_chunks, caption, thumb, ts, created_at)
   VALUES (?,?,?,?,?,?,?,?,?,?,?)
 `);
@@ -310,7 +314,9 @@ function enqueueEvent(recipientId, type, payload, refId) {
     stmtDeleteOldest.run(recipientId, toDrop);
     console.warn(`[Queue] ${recipientId}: limit reached, dropped ${toDrop} oldest events`);
   }
-  return Number(stmtInsertEvent.run(recipientId, type, JSON.stringify(payload), refId || null, Date.now()).lastInsertRowid);
+  const eventId = Number(stmtInsertEvent.run(recipientId, type, JSON.stringify(payload), refId || null, Date.now()).lastInsertRowid);
+  serverAudit('event_enqueued', { eventId, recipientId, type, refId: refId || null });
+  return eventId;
 }
 
 function flushEventsToUser(userId, ws) {
@@ -339,6 +345,7 @@ setInterval(() => {
       try {
         send(userWs, { type: ev.type, ...JSON.parse(ev.payload), eventId: ev.id });
         stmtUpdateRetry.run(now, ev.id);
+        serverAudit('event_sent', { eventId: ev.id, recipientId: userId, type: ev.type, retryCount: ev.retry_count });
       } catch (e) {
         console.error('[Retry] event error', ev.id, e.message);
       }
@@ -456,6 +463,7 @@ wss.on('connection', (ws, req) => {
   presenceSubs.set(ws, new Set());
 
   let myId = null;
+  let authTimer = setTimeout(() => { if (!myId) { console.warn(`[Auth] timeout from ${ip}`); try { ws.close(4003, 'Authentication timeout'); } catch (_e) {} } }, 15_000);
   let _pingTimer = null;
   let _pongTimer = null;
 
@@ -496,6 +504,7 @@ wss.on('connection', (ws, req) => {
 
     // ── Аутентификация ──────────────────────────────────────────────────────
     if (data.type === 'auth' || data.type === 'register') {
+      if (myId) { send(ws, { type: 'auth-failed', reason: 'already-authenticated' }); return; }
       const result = authenticate(data);
       if (!result.ok) {
         console.warn(`[Auth] rejected from ${ip}: ${result.reason}`);
@@ -505,10 +514,10 @@ wss.on('connection', (ws, req) => {
       }
       const old = peers.get(result.id);
       if (old && old !== ws) {
-        old.onclose = null;
         try { old.close(1000, 'New session started'); } catch (_e) {}
       }
       myId = result.id;
+      clearTimeout(authTimer); authTimer = null;
       ws._hidden = false;
       ws._hiddenAt = null;
       peers.set(myId, ws);
@@ -631,10 +640,19 @@ wss.on('connection', (ws, req) => {
       if (!Number.isFinite(size) || size < 0 || size > MAX_FILE_BYTES) return;
       if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_FILE_CHUNKS) return;
 
-      stmtInsertHeader.run(
-        fileId, myId, recipient, name, size, mimeType, totalChunks,
-        '', '', Number(data.ts) || Date.now(), Date.now()
-      );
+      try {
+        stmtInsertHeader.run(
+          fileId, myId, recipient, name, size, mimeType, totalChunks,
+          '', '', Number(data.ts) || Date.now(), Date.now()
+        );
+      } catch (_e) {
+        const existing = stmtGetHeader.get(fileId);
+        if (!existing || existing.sender_id !== myId || existing.recipient_id !== recipient || existing.size !== size || existing.total_chunks !== totalChunks) {
+          serverAudit('file_header_rejected', { fileId, from: myId, reason: 'file-id-conflict' });
+          send(ws, { type: 'file-header-rejected', fileId, reason: 'file-id-conflict' });
+          return;
+        }
+      }
       send(ws, { type: 'store-file-header-ack', fileId });
       return;
     }
@@ -767,6 +785,7 @@ wss.on('connection', (ws, req) => {
         return;
       }
       if (payload.length > MAX_PAYLOAD - 1024) {
+        serverAudit('msg_rejected', { msgId, from: myId, to: target, reason: 'payload-too-large' });
         send(ws, { type: 'msg-rejected', msgId, reason: 'payload-too-large' });
         return;
       }
@@ -790,6 +809,7 @@ wss.on('connection', (ws, req) => {
       } else {
         sendPush(target, `💬 ${myId}`);
       }
+      serverAudit('msg_accepted', { msgId, eventId, from: myId, to: target });
       send(ws, { type: 'msg-accepted', msgId, eventId, ts: Date.now() });
       return;
     }
@@ -816,10 +836,15 @@ wss.on('connection', (ws, req) => {
     if (data.type === 'ack-event') {
       const id = Number(data.eventId);
       if (!Number.isInteger(id) || id <= 0) return;
+      const ev = stmtGetEventById.get(id);
+      if (!ev || ev.recipient_id !== myId) {
+        serverAudit('ack_event_rejected', { eventId: id, from: myId, reason: 'not-recipient' });
+        console.warn(`[Security] rejected ack-event ${id} from ${myId}`);
+        return;
+      }
       // Для входящего сообщения ack события означает, что оно обработано и
       // показано пользователю — подтверждаем доставку отправителю. Это делает
       // порядок ack-msg/ack-event неважным.
-      const ev = stmtGetEventById.get(id);
       if (ev && ev.type === 'incoming-msg' && ev.recipient_id === myId) {
         let sender = null;
         let msgId = null;
@@ -868,6 +893,7 @@ wss.on('connection', (ws, req) => {
     console.log(`[WS] close ${myId || '-'} code=${code} reason=${String(reason || '')}`);
     if (_pingTimer) clearTimeout(_pingTimer);
     if (_pongTimer) clearTimeout(_pongTimer);
+    if (authTimer) clearTimeout(authTimer);
     _pingTimer = null;
     _pongTimer = null;
 
@@ -963,5 +989,4 @@ if (SELF_PING_ENABLED) {
 }
 
 console.log(`[K-Chat server] ready on port ${PORT}`);
-
 
