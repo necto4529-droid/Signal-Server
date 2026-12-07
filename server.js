@@ -869,24 +869,12 @@ wss.on('connection', (ws, req) => {
         console.warn(`[Security] rejected ack-event ${id} from ${myId}`);
         return;
       }
-      // Для входящего сообщения ack события означает, что оно обработано и
-      // показано пользователю — подтверждаем доставку отправителю. Это делает
-      // порядок ack-msg/ack-event неважным.
+      // ack-event подтверждает только приём durable-события устройством.
+      // Две галочки для обычного сообщения ставятся отдельно через
+      // зашифрованный chat-read после открытия пользователем чата.
       if (ev && ev.type === 'incoming-msg' && ev.recipient_id === myId) {
-        let sender = null;
-        let msgId = null;
-        try { const p = JSON.parse(ev.payload); sender = p.from || null; msgId = p.msgId || null; } catch (_e) {}
-        if (sender && msgId) {
-          const payload = { msgId, by: myId };
-          const deliveredEventId = enqueueEvent(sender, 'msg-delivered', payload, msgId);
-          const senderWs = peers.get(sender);
-          if (senderWs && senderWs.readyState === WebSocket.OPEN) {
-            send(senderWs, { type: 'msg-delivered', ...payload, eventId: deliveredEventId });
-            stmtUpdateRetry.run(Date.now(), deliveredEventId);
-          }
-        }
-        // Событие НЕ удаляем: запись нужна, чтобы позже доставить ack-msg
-        // (прочитано) отправителю. Помечаем «доставлено» и больше не шлём.
+        // Событие не удаляем до ack-msg: это позволяет отдельно подтвердить
+        // прочтение, когда пользователь действительно открыл чат.
         stmtMarkDelivered.run(id);
         return;
       }
