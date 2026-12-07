@@ -70,7 +70,9 @@ db.exec(`
     secret_hash TEXT NOT NULL,
     created_at  INTEGER NOT NULL,
     last_seen   INTEGER NOT NULL,
-    last_seen_visible INTEGER NOT NULL DEFAULT 0
+    last_seen_visible INTEGER NOT NULL DEFAULT 0,
+    public_key  TEXT DEFAULT NULL,
+    key_version INTEGER NOT NULL DEFAULT 1
   );
 
   CREATE TABLE IF NOT EXISTS events (
@@ -119,6 +121,8 @@ for (const ddl of [
   `ALTER TABLE events ADD COLUMN ref_id TEXT`,
   `ALTER TABLE events ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN last_seen_visible INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN public_key TEXT DEFAULT NULL`,
+  `ALTER TABLE users ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1`,
 ]) {
   try { db.exec(ddl); } catch (_e) { /* колонка уже есть */ }
 }
@@ -130,6 +134,8 @@ const stmtGetUser        = db.prepare(`SELECT * FROM users WHERE id=?`);
 const stmtCreateUser     = db.prepare(`INSERT INTO users (id,secret_hash,created_at,last_seen,last_seen_visible) VALUES (?,?,?,?,?)`);
 const stmtTouchUser      = db.prepare(`UPDATE users SET last_seen=? WHERE id=?`);
 const stmtSetVisibility  = db.prepare(`UPDATE users SET last_seen_visible=? WHERE id=?`);
+const stmtSetPublicKey   = db.prepare(`UPDATE users SET public_key=?, key_version=? WHERE id=?`);
+const stmtGetPublicKey   = db.prepare(`SELECT id, public_key, key_version FROM users WHERE id=?`);
 
 const stmtInsertEvent    = db.prepare(`INSERT INTO events (recipient_id,type,payload,ref_id,created_at) VALUES (?,?,?,?,?)`);
 const stmtGetEvents      = db.prepare(`SELECT * FROM events WHERE recipient_id=? AND delivered=0 ORDER BY created_at ASC LIMIT 2000`);
@@ -539,6 +545,26 @@ wss.on('connection', (ws, req) => {
     }
 
     if (!myId) { send(ws, { type: 'error', msg: 'not-authenticated' }); return; }
+
+    if (data.type === 'publish-public-key') {
+      const publicKey = String(data.publicKey || '');
+      const version = Number.isInteger(data.keyVersion) ? data.keyVersion : 1;
+      // ECDH P-256 uncompressed public key is exactly 65 bytes, base64 is 88 chars.
+      let valid = false;
+      try { const raw = Buffer.from(publicKey, 'base64'); valid = raw.length === 65 && raw[0] === 4; } catch (_) {}
+      if (!valid || version < 1 || version > 1000) { send(ws, { type: 'public-key-rejected', reason: 'invalid-public-key' }); return; }
+      stmtSetPublicKey.run(publicKey, version, myId);
+      send(ws, { type: 'public-key-published', keyVersion: version });
+      return;
+    }
+
+    if (data.type === 'get-public-key') {
+      const target = String(data.peerId || data.target || '').toLowerCase().trim();
+      if (!ID_RE.test(target)) { send(ws, { type: 'public-key', requestId: data.requestId || null, peerId: target, publicKey: null, keyVersion: null, reason: 'bad-target' }); return; }
+      const row = stmtGetPublicKey.get(target);
+      send(ws, { type: 'public-key', requestId: data.requestId || null, peerId: target, publicKey: row?.public_key || null, keyVersion: row?.key_version || null });
+      return;
+    }
 
     // ── Push-подписка ───────────────────────────────────────────────────────
     if (data.type === 'register-push') {
