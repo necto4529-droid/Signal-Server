@@ -327,6 +327,7 @@ function flushEventsToUser(userId, ws) {
     try {
       send(ws, { type: ev.type, ...JSON.parse(ev.payload), eventId: ev.id });
       stmtUpdateRetry.run(now, ev.id);
+      serverAudit('event_sent', { eventId: ev.id, recipientId: userId, type: ev.type, retryCount: ev.retry_count });
     } catch (e) {
       console.error('[Flush] event error', ev.id, e.message);
     }
@@ -345,7 +346,7 @@ setInterval(() => {
       try {
         send(userWs, { type: ev.type, ...JSON.parse(ev.payload), eventId: ev.id });
         stmtUpdateRetry.run(now, ev.id);
-        serverAudit('event_sent', { eventId: ev.id, recipientId: userId, type: ev.type, retryCount: ev.retry_count });
+        serverAudit('event_sent', { eventId: ev.id, recipientId: recipient_id, type: ev.type, retryCount: ev.retry_count });
       } catch (e) {
         console.error('[Retry] event error', ev.id, e.message);
       }
@@ -989,4 +990,3 @@ if (SELF_PING_ENABLED) {
 }
 
 console.log(`[K-Chat server] ready on port ${PORT}`);
-
