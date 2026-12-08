@@ -268,7 +268,13 @@ async function sendFcmPush(userId, eventId = null) {
             token: device.token,
             notification: { title: 'K-Chat', body: 'Новое сообщение' },
             data: { kind: 'kchat-message', action: 'sync' },
-            android: { priority: 'high', notification: { channel_id: 'kchat_messages' } }
+            android: {
+              priority: 'high',
+              notification: {
+                channel_id: 'kchat_messages_v2',
+                sound: 'custom_sound_1'
+              }
+            }
           } })
         });
         if (response.ok) {
