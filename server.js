@@ -114,6 +114,14 @@ db.exec(`
     PRIMARY KEY (file_id, chunk_index)
   );
   CREATE INDEX IF NOT EXISTS idx_file_chunks_file ON file_chunks (file_id);
+
+  CREATE TABLE IF NOT EXISTS push_deliveries (
+    recipient_id TEXT NOT NULL,
+    event_id     INTEGER NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending',
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (recipient_id, event_id)
+  );
 `);
 
 // Миграции для существующих БД (колонки, добавленные после первого релиза).
@@ -165,6 +173,9 @@ const stmtMarkDelivered  = db.prepare(`UPDATE events SET delivered=1 WHERE id=?`
 const stmtPendingUsers   = db.prepare(`SELECT DISTINCT recipient_id FROM events WHERE last_retry<? AND delivered=0`);
 const stmtCleanupEvents  = db.prepare(`DELETE FROM events WHERE created_at<?`);
 const stmtDeleteRefEvents= db.prepare(`DELETE FROM events WHERE recipient_id=? AND type='file-available' AND ref_id=?`);
+const stmtClaimPush       = db.prepare(`INSERT OR IGNORE INTO push_deliveries (recipient_id,event_id,status,updated_at) VALUES (?,?,?,?)`);
+const stmtMarkPushSent    = db.prepare(`UPDATE push_deliveries SET status='sent',updated_at=? WHERE recipient_id=? AND event_id=?`);
+const stmtDeletePushClaim = db.prepare(`DELETE FROM push_deliveries WHERE recipient_id=? AND event_id=? AND status='pending'`);
 
 const stmtInsertHeader   = db.prepare(`
   INSERT INTO file_headers
@@ -246,46 +257,76 @@ async function sendFcmPush(userId) {
   if (!devices.length) return false;
   const accessToken = await getFcmAccessToken();
   const stale = new Set();
+  let sentCount = 0;
   for (const device of devices) {
-    try {
-      const response = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(FCM_PROJECT_ID)}/messages:send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
-        body: JSON.stringify({ message: {
-          token: device.token,
-          notification: { title: 'K-Chat', body: 'Новое сообщение' },
-          data: { kind: 'kchat-message', action: 'sync' },
-          android: { priority: 'high', notification: { channel_id: 'kchat_messages' } }
-        } })
-      });
-      if (!response.ok) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const response = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(FCM_PROJECT_ID)}/messages:send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+          body: JSON.stringify({ message: {
+            token: device.token,
+            notification: { title: 'K-Chat', body: 'Новое сообщение' },
+            data: { kind: 'kchat-message', action: 'sync' },
+            android: { priority: 'high', notification: { channel_id: 'kchat_messages' } }
+          } })
+        });
+        if (response.ok) {
+          serverAudit('fcm_sent', { userId, attempt });
+          sentCount++;
+          break;
+        }
         const body = await response.text();
-        if (/UNREGISTERED|NOT_FOUND|registration-token-not-registered/i.test(body)) stale.add(device.token);
-        serverAudit('fcm_send_failed', { userId, status: response.status, stale: stale.has(device.token) });
-      } else {
-        serverAudit('fcm_sent', { userId });
+        if (/UNREGISTERED|NOT_FOUND|registration-token-not-registered/i.test(body)) {
+          stale.add(device.token);
+          serverAudit('fcm_send_failed', { userId, status: response.status, stale: true });
+          break;
+        }
+        serverAudit('fcm_send_failed', { userId, status: response.status, attempt, retrying: attempt < 3 });
+        if (attempt < 3) await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+      } catch (e) {
+        serverAudit('fcm_send_error', { userId, attempt, retrying: attempt < 3, error: String(e.message || e) });
+        if (attempt < 3) await new Promise(resolve => setTimeout(resolve, attempt * 1000));
       }
-    } catch (e) {
-      serverAudit('fcm_send_error', { userId, error: String(e.message || e) });
     }
   }
   if (stale.size) {
     fcmSubs[userId] = devices.filter(d => !stale.has(d.token));
     saveFcmSubscriptions();
   }
-  return true;
+  return sentCount > 0;
 }
 
-async function sendPush(userId, message) {
+async function sendPush(userId, message, eventId = null) {
+  const pushEventId = Number(eventId);
+  if (!Number.isInteger(pushEventId) || pushEventId < 1) return;
+  // Один и тот же durable event может повторно попасть в обработчик после
+  // reconnect/delta-sync. SQLite-claim не даёт отправить второй push.
+  const claimed = stmtClaimPush.run(userId, pushEventId, 'pending', Date.now()).changes > 0;
+  if (!claimed) {
+    serverAudit('push_duplicate_suppressed', { recipientId: userId, eventId: pushEventId });
+    return;
+  }
   // FCM является основным каналом. OneSignal используется только если FCM
   // ещё не настроен на сервере, чтобы не отправлять два уведомления подряд.
   if (FCM_PROJECT_ID && FCM_CLIENT_EMAIL && FCM_PRIVATE_KEY) {
-    try { await sendFcmPush(userId); } catch (e) { serverAudit('fcm_push_error', { userId, error: String(e.message || e) }); }
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const sent = await sendFcmPush(userId);
+        if (sent) stmtMarkPushSent.run(Date.now(), userId, pushEventId);
+        else stmtDeletePushClaim.run(userId, pushEventId);
+        break;
+      } catch (e) {
+        serverAudit('fcm_push_error', { userId, attempt, retrying: attempt < 3, error: String(e.message || e) });
+        if (attempt < 3) await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+        else stmtDeletePushClaim.run(userId, pushEventId);
+      }
+    }
     return;
   }
-  if (!ONESIGNAL_KEY || !pushSubs[userId]) return;
+  if (!ONESIGNAL_KEY || !pushSubs[userId]) { stmtDeletePushClaim.run(userId, pushEventId); return; }
   try {
-    await fetch('https://api.onesignal.com/notifications', {
+    const response = await fetch('https://api.onesignal.com/notifications', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Basic ${ONESIGNAL_KEY}` },
       body: JSON.stringify({
@@ -295,7 +336,30 @@ async function sendPush(userId, message) {
         headings: { en: 'K-Chat' }
       })
     });
-  } catch (_e) { /* push не критичен */ }
+    if (response.ok) stmtMarkPushSent.run(Date.now(), userId, pushEventId);
+    else stmtDeletePushClaim.run(userId, pushEventId);
+  } catch (_e) { stmtDeletePushClaim.run(userId, pushEventId); }
+}
+
+// Не отправляем push мгновенно при кратком переходе WebView в hidden.
+// За это время приложение успевает прислать presence-show и получить durable-событие
+// через WebSocket. Проверка event ещё раз исключает push для уже подтверждённого события.
+function schedulePush(userId, message, eventId, delayMs = 2000) {
+  const pushEventId = Number(eventId);
+  if (!Number.isInteger(pushEventId) || pushEventId < 1) return;
+  setTimeout(() => {
+    const event = stmtGetEventById.get(pushEventId);
+    if (!event || event.recipient_id !== userId || event.delivered) {
+      serverAudit('push_suppressed_event_completed', { recipientId: userId, eventId: pushEventId });
+      return;
+    }
+    const recipientWs = peers.get(userId);
+    if (recipientWs && recipientWs.readyState === WebSocket.OPEN && !recipientWs._hidden) {
+      serverAudit('push_suppressed_recipient_visible', { recipientId: userId, eventId: pushEventId });
+      return;
+    }
+    sendPush(userId, message, pushEventId);
+  }, delayMs);
 }
 
 // ─── Бинарный протокол (маскировка трафика) ──────────────────────────────────
@@ -443,6 +507,11 @@ setInterval(() => {
     const events = stmtGetPending.all(recipient_id, cutoff);
     for (const ev of events) {
       try {
+        if (userWs._hidden) {
+          if (ev.type === 'incoming-msg') schedulePush(recipient_id, '💬 K-Chat', ev.id);
+          else if (ev.type === 'file-available') schedulePush(recipient_id, '📎 Файл', ev.id);
+          continue;
+        }
         send(userWs, { type: ev.type, ...JSON.parse(ev.payload), eventId: ev.id });
         stmtUpdateRetry.run(now, ev.id);
         serverAudit('event_sent', { eventId: ev.id, recipientId: recipient_id, type: ev.type, retryCount: ev.retry_count });
@@ -540,7 +609,7 @@ function notifyFileAvailable(header, receivedCount) {
     send(recipientWs, { type: 'file-available', ...payload, eventId });
     stmtUpdateRetry.run(Date.now(), eventId);
   } else {
-    sendPush(header.recipient_id, '📎 Файл');
+    schedulePush(header.recipient_id, '📎 Файл', eventId);
   }
 }
 
@@ -674,8 +743,9 @@ wss.on('connection', (ws, req) => {
         return;
       }
       const current = Array.isArray(fcmSubs[myId]) ? fcmSubs[myId] : [];
-      const next = current.filter(x => x && x.token !== token);
-      next.unshift({ token, platform: String(data.platform || 'android').slice(0, 20), updatedAt: Date.now() });
+      const deviceId = String(data.deviceId || '').trim().slice(0, 100);
+      const next = current.filter(x => x && x.token !== token && (!deviceId || !x.deviceId || x.deviceId !== deviceId));
+      next.unshift({ token, deviceId, platform: String(data.platform || 'android').slice(0, 20), updatedAt: Date.now() });
       fcmSubs[myId] = next.slice(0, 5);
       saveFcmSubscriptions();
       serverAudit('fcm_registered', { userId: myId, devices: fcmSubs[myId].length });
@@ -956,7 +1026,7 @@ wss.on('connection', (ws, req) => {
         send(targetWs, { type: 'incoming-msg', from: myId, msgId, payload, eventId });
         stmtUpdateRetry.run(Date.now(), eventId);
       } else {
-        sendPush(target, `💬 ${myId}`);
+        schedulePush(target, `💬 ${myId}`, eventId);
       }
       serverAudit('msg_accepted', { msgId, eventId, from: myId, to: target });
       send(ws, { type: 'msg-accepted', msgId, eventId, ts: Date.now() });
