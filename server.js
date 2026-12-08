@@ -366,7 +366,7 @@ function isSilentIncomingEvent(ev) {
   if (!ev || ev.type !== 'incoming-msg') return false;
   try {
     const payload = JSON.parse(ev.payload || '{}');
-    return String(payload.msgId || '').startsWith('profile-sync-');
+    return payload.silentPush === true || String(payload.msgId || '').startsWith('profile-sync-');
   } catch (_e) { return false; }
 }
 
@@ -1006,6 +1006,7 @@ wss.on('connection', (ws, req) => {
       const target = String(data.target || '').toLowerCase();
       const msgId = String(data.msgId || '');
       const payload = data.payload;
+      const silentPush = data.silentPush === true || msgId.startsWith('profile-sync-');
       if (!msgId || typeof payload !== 'string') return;
       if (!ID_RE.test(target)) {
         send(ws, { type: 'msg-rejected', msgId, reason: 'bad-target' });
@@ -1028,13 +1029,13 @@ wss.on('connection', (ws, req) => {
       // Событие сначала durable-записывается в SQLite, и только потом
       // подтверждаем отправителю. Клиент убирает сообщение из outbox ТОЛЬКО
       // после msg-accepted — это и есть гарантия, что оно не потеряется.
-      const eventId = enqueueEvent(target, 'incoming-msg', { from: myId, msgId, payload }, msgId);
+      const eventId = enqueueEvent(target, 'incoming-msg', { from: myId, msgId, payload, silentPush }, msgId);
       const targetWs = peers.get(target);
       if (targetWs && targetWs.readyState === WebSocket.OPEN && !targetWs._hidden) {
         send(targetWs, { type: 'incoming-msg', from: myId, msgId, payload, eventId });
         stmtUpdateRetry.run(Date.now(), eventId);
       } else {
-        if (msgId.startsWith('profile-sync-')) {
+        if (silentPush) {
           serverAudit('push_suppressed_silent_event', { recipientId: target, eventId, msgId });
         } else {
           schedulePush(target, `💬 ${myId}`, eventId);
