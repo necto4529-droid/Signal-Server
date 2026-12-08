@@ -181,27 +181,117 @@ const stmtDeleteHeader   = db.prepare(`DELETE FROM file_headers WHERE file_id=?`
 const stmtPendingFiles   = db.prepare(`SELECT * FROM file_headers WHERE recipient_id=?`);
 const stmtOldFiles       = db.prepare(`SELECT file_id FROM file_headers WHERE created_at<?`);
 
-// ─── Push (OneSignal) ────────────────────────────────────────────────────────
-// Ключ больше не хранится в исходниках. Если переменная не задана — push выключен.
+// ─── Push (FCM + совместимость с OneSignal) ──────────────────────────────────
+// Содержимое E2EE-сообщений никогда не передаётся в push. Уведомление содержит
+// только общий текст «Новое сообщение в K-Chat», а само сообщение забирается
+// клиентом из durable-очереди через WebSocket.
 const pushFile = path.join(__dirname, 'push_subscriptions.json');
 let pushSubs = {};
 try { if (fs.existsSync(pushFile)) pushSubs = JSON.parse(fs.readFileSync(pushFile, 'utf8')); } catch (_e) { pushSubs = {}; }
+const fcmFile = path.join(__dirname, 'fcm_subscriptions.json');
+let fcmSubs = {};
+try { if (fs.existsSync(fcmFile)) fcmSubs = JSON.parse(fs.readFileSync(fcmFile, 'utf8')); } catch (_e) { fcmSubs = {}; }
 
 const ONESIGNAL_APP_ID = process.env.ONESIGNAL_APP_ID || 'c5b0ecd0-3e67-47a0-823d-771a7c4de3be';
 const ONESIGNAL_KEY = process.env.ONESIGNAL_KEY || '';
+const FCM_PROJECT_ID = process.env.FCM_PROJECT_ID || '';
+const FCM_CLIENT_EMAIL = process.env.FCM_CLIENT_EMAIL || '';
+const FCM_PRIVATE_KEY = (process.env.FCM_PRIVATE_KEY || '').replace(/\\n/g, '\n');
+let fcmAccessToken = null;
+let fcmAccessTokenExp = 0;
+
+function base64url(value) {
+  return Buffer.from(value).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function getFcmAccessToken() {
+  if (!FCM_PROJECT_ID || !FCM_CLIENT_EMAIL || !FCM_PRIVATE_KEY) return null;
+  if (fcmAccessToken && Date.now() < fcmAccessTokenExp - 60_000) return fcmAccessToken;
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claim = base64url(JSON.stringify({
+    iss: FCM_CLIENT_EMAIL,
+    scope: 'https://www.googleapis.com/auth/firebase.messaging',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: now,
+    exp: now + 3600
+  }));
+  const unsigned = `${header}.${claim}`;
+  const sign = crypto.createSign('RSA-SHA256');
+  sign.update(unsigned);
+  const assertion = `${unsigned}.${base64url(sign.sign(FCM_PRIVATE_KEY))}`;
+  const response = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion
+    })
+  });
+  if (!response.ok) throw new Error(`FCM OAuth ${response.status}`);
+  const data = await response.json();
+  if (!data.access_token) throw new Error('FCM OAuth returned no access token');
+  fcmAccessToken = data.access_token;
+  fcmAccessTokenExp = Date.now() + Number(data.expires_in || 3600) * 1000;
+  return fcmAccessToken;
+}
+
+function saveFcmSubscriptions() {
+  try { fs.writeFileSync(fcmFile, JSON.stringify(fcmSubs)); } catch (e) { serverAudit('fcm_subscription_save_failed', { error: String(e.message || e) }); }
+}
+
+async function sendFcmPush(userId) {
+  if (!FCM_PROJECT_ID || !FCM_CLIENT_EMAIL || !FCM_PRIVATE_KEY) return false;
+  const devices = Array.isArray(fcmSubs[userId]) ? fcmSubs[userId] : [];
+  if (!devices.length) return false;
+  const accessToken = await getFcmAccessToken();
+  const stale = new Set();
+  for (const device of devices) {
+    try {
+      const response = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(FCM_PROJECT_ID)}/messages:send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ message: {
+          token: device.token,
+          notification: { title: 'K-Chat', body: 'Новое сообщение' },
+          data: { kind: 'kchat-message', action: 'sync' },
+          android: { priority: 'high', notification: { channel_id: 'kchat_messages' } }
+        } })
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        if (/UNREGISTERED|NOT_FOUND|registration-token-not-registered/i.test(body)) stale.add(device.token);
+        serverAudit('fcm_send_failed', { userId, status: response.status, stale: stale.has(device.token) });
+      } else {
+        serverAudit('fcm_sent', { userId });
+      }
+    } catch (e) {
+      serverAudit('fcm_send_error', { userId, error: String(e.message || e) });
+    }
+  }
+  if (stale.size) {
+    fcmSubs[userId] = devices.filter(d => !stale.has(d.token));
+    saveFcmSubscriptions();
+  }
+  return true;
+}
 
 async function sendPush(userId, message) {
-  if (!ONESIGNAL_KEY) return;
-  const playerId = pushSubs[userId];
-  if (!playerId) return;
+  // FCM является основным каналом. OneSignal используется только если FCM
+  // ещё не настроен на сервере, чтобы не отправлять два уведомления подряд.
+  if (FCM_PROJECT_ID && FCM_CLIENT_EMAIL && FCM_PRIVATE_KEY) {
+    try { await sendFcmPush(userId); } catch (e) { serverAudit('fcm_push_error', { userId, error: String(e.message || e) }); }
+    return;
+  }
+  if (!ONESIGNAL_KEY || !pushSubs[userId]) return;
   try {
     await fetch('https://api.onesignal.com/notifications', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Basic ${ONESIGNAL_KEY}` },
       body: JSON.stringify({
         app_id: ONESIGNAL_APP_ID,
-        include_player_ids: [playerId],
-        contents: { en: message },
+        include_player_ids: [pushSubs[userId]],
+        contents: { en: 'Новое сообщение' },
         headings: { en: 'K-Chat' }
       })
     });
@@ -446,7 +536,7 @@ function notifyFileAvailable(header, receivedCount) {
   stmtDeleteRefEvents.run(header.recipient_id, header.file_id);
   const eventId = enqueueEvent(header.recipient_id, 'file-available', payload, header.file_id);
   const recipientWs = peers.get(header.recipient_id);
-  if (recipientWs && recipientWs.readyState === WebSocket.OPEN) {
+  if (recipientWs && recipientWs.readyState === WebSocket.OPEN && !recipientWs._hidden) {
     send(recipientWs, { type: 'file-available', ...payload, eventId });
     stmtUpdateRetry.run(Date.now(), eventId);
   } else {
@@ -574,6 +664,22 @@ wss.on('connection', (ws, req) => {
       if (!data.playerId || typeof data.playerId !== 'string') return;
       pushSubs[myId] = String(data.playerId).slice(0, 200);
       try { fs.writeFileSync(pushFile, JSON.stringify(pushSubs)); } catch (_e) {}
+      return;
+    }
+
+    if (data.type === 'register-fcm') {
+      const token = String(data.token || '').trim();
+      if (token.length < 20 || token.length > 4096) {
+        serverAudit('fcm_registration_rejected', { userId: myId, reason: 'invalid-token' });
+        return;
+      }
+      const current = Array.isArray(fcmSubs[myId]) ? fcmSubs[myId] : [];
+      const next = current.filter(x => x && x.token !== token);
+      next.unshift({ token, platform: String(data.platform || 'android').slice(0, 20), updatedAt: Date.now() });
+      fcmSubs[myId] = next.slice(0, 5);
+      saveFcmSubscriptions();
+      serverAudit('fcm_registered', { userId: myId, devices: fcmSubs[myId].length });
+      send(ws, { type: 'fcm-registered' });
       return;
     }
 
@@ -846,7 +952,7 @@ wss.on('connection', (ws, req) => {
       // после msg-accepted — это и есть гарантия, что оно не потеряется.
       const eventId = enqueueEvent(target, 'incoming-msg', { from: myId, msgId, payload }, msgId);
       const targetWs = peers.get(target);
-      if (targetWs && targetWs.readyState === WebSocket.OPEN) {
+      if (targetWs && targetWs.readyState === WebSocket.OPEN && !targetWs._hidden) {
         send(targetWs, { type: 'incoming-msg', from: myId, msgId, payload, eventId });
         stmtUpdateRetry.run(Date.now(), eventId);
       } else {
