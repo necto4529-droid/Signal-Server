@@ -44,7 +44,10 @@ const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES || 500 * 1024 * 1024);
 const MAX_FILE_CHUNKS = Number(process.env.MAX_FILE_CHUNKS || 200000);
 const MAX_CHUNKS_PER_MSG = 8;
 const MAX_CHUNK_B64 = 1536 * 1024;
-const MAX_NAME_LEN = 8192;
+// Клиент передаёт сюда K1:<base64> с зашифрованными метаданными файла,
+// а не только исходное имя. В метаданные может входить профиль с аватаром.
+// 8 КБ было недостаточно для аватаров 480x480 и молча ломало весь upload.
+const MAX_FILE_META_LEN = Number(process.env.MAX_FILE_META_LEN || 512 * 1024);
 const RETRY_INTERVAL_MS = 30_000;
 const PING_INTERVAL = 60_000;
 const PONG_TIMEOUT = 40_000;
@@ -662,10 +665,23 @@ wss.on('connection', (ws, req) => {
       const size = Number(data.size);
       const totalChunks = Number(data.totalChunks);
       const mimeType = String(data.mimeType || 'application/octet-stream').slice(0, 120);
-      if (!FILE_ID_RE.test(fileId) || !ID_RE.test(recipient)) return;
-      if (!name || name.length > MAX_NAME_LEN) return;
-      if (!Number.isFinite(size) || size < 0 || size > MAX_FILE_BYTES) return;
-      if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_FILE_CHUNKS) return;
+      if (!FILE_ID_RE.test(fileId) || !ID_RE.test(recipient)) {
+        send(ws, { type: 'file-header-rejected', fileId, reason: 'bad-file-id-or-recipient' });
+        return;
+      }
+      if (!name || name.length > MAX_FILE_META_LEN) {
+        serverAudit('file_header_rejected', { fileId, from: myId, reason: 'file-meta-too-large', length: name.length, limit: MAX_FILE_META_LEN });
+        send(ws, { type: 'file-header-rejected', fileId, reason: 'file-meta-too-large' });
+        return;
+      }
+      if (!Number.isFinite(size) || size < 0 || size > MAX_FILE_BYTES) {
+        send(ws, { type: 'file-header-rejected', fileId, reason: 'file-too-large' });
+        return;
+      }
+      if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_FILE_CHUNKS) {
+        send(ws, { type: 'file-header-rejected', fileId, reason: 'bad-total-chunks' });
+        return;
+      }
 
       try {
         stmtInsertHeader.run(
