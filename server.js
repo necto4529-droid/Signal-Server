@@ -251,7 +251,7 @@ function saveFcmSubscriptions() {
   try { fs.writeFileSync(fcmFile, JSON.stringify(fcmSubs)); } catch (e) { serverAudit('fcm_subscription_save_failed', { error: String(e.message || e) }); }
 }
 
-async function sendFcmPush(userId) {
+async function sendFcmPush(userId, eventId = null) {
   if (!FCM_PROJECT_ID || !FCM_CLIENT_EMAIL || !FCM_PRIVATE_KEY) return false;
   const devices = Array.isArray(fcmSubs[userId]) ? fcmSubs[userId] : [];
   if (!devices.length) return false;
@@ -272,7 +272,7 @@ async function sendFcmPush(userId) {
           } })
         });
         if (response.ok) {
-          serverAudit('fcm_sent', { userId, attempt });
+          serverAudit('fcm_sent', { userId, eventId: eventId || null, attempt });
           sentCount++;
           break;
         }
@@ -312,7 +312,7 @@ async function sendPush(userId, message, eventId = null) {
   if (FCM_PROJECT_ID && FCM_CLIENT_EMAIL && FCM_PRIVATE_KEY) {
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        const sent = await sendFcmPush(userId);
+        const sent = await sendFcmPush(userId, pushEventId);
         if (sent) stmtMarkPushSent.run(Date.now(), userId, pushEventId);
         else stmtDeletePushClaim.run(userId, pushEventId);
         break;
@@ -360,6 +360,14 @@ function schedulePush(userId, message, eventId, delayMs = 2000) {
     }
     sendPush(userId, message, pushEventId);
   }, delayMs);
+}
+
+function isSilentIncomingEvent(ev) {
+  if (!ev || ev.type !== 'incoming-msg') return false;
+  try {
+    const payload = JSON.parse(ev.payload || '{}');
+    return String(payload.msgId || '').startsWith('profile-sync-');
+  } catch (_e) { return false; }
 }
 
 // ─── Бинарный протокол (маскировка трафика) ──────────────────────────────────
@@ -508,7 +516,7 @@ setInterval(() => {
     for (const ev of events) {
       try {
         if (userWs._hidden) {
-          if (ev.type === 'incoming-msg') schedulePush(recipient_id, '💬 K-Chat', ev.id);
+          if (ev.type === 'incoming-msg' && !isSilentIncomingEvent(ev)) schedulePush(recipient_id, '💬 K-Chat', ev.id);
           else if (ev.type === 'file-available') schedulePush(recipient_id, '📎 Файл', ev.id);
           continue;
         }
@@ -1026,7 +1034,11 @@ wss.on('connection', (ws, req) => {
         send(targetWs, { type: 'incoming-msg', from: myId, msgId, payload, eventId });
         stmtUpdateRetry.run(Date.now(), eventId);
       } else {
-        schedulePush(target, `💬 ${myId}`, eventId);
+        if (msgId.startsWith('profile-sync-')) {
+          serverAudit('push_suppressed_silent_event', { recipientId: target, eventId, msgId });
+        } else {
+          schedulePush(target, `💬 ${myId}`, eventId);
+        }
       }
       serverAudit('msg_accepted', { msgId, eventId, from: myId, to: target });
       send(ws, { type: 'msg-accepted', msgId, eventId, ts: Date.now() });
