@@ -271,7 +271,7 @@ async function sendFcmPush(userId, eventId = null) {
             android: {
               priority: 'high',
               notification: {
-                channel_id: 'kchat_messages_v2',
+                channel_id: 'kchat_messages_v3_sound1',
                 sound: 'custom_sound_1'
               }
             }
