@@ -767,6 +767,18 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    if (data.type === 'unregister-fcm') {
+      const token = String(data.token || '').trim();
+      const deviceId = String(data.deviceId || '').trim().slice(0, 100);
+      const current = Array.isArray(fcmSubs[myId]) ? fcmSubs[myId] : [];
+      const next = current.filter(x => x && (!deviceId || x.deviceId !== deviceId) && (!token || x.token !== token));
+      if (next.length) fcmSubs[myId] = next;
+      else delete fcmSubs[myId];
+      saveFcmSubscriptions();
+      serverAudit('fcm_unregistered', { userId: myId, devices: next.length });
+      return;
+    }
+
     // ── Presence ────────────────────────────────────────────────────────────
     if (data.type === 'presence-visibility') {
       // Пользователь разрешил/запретил показывать его «был в сети».
