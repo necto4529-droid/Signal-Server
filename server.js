@@ -50,6 +50,8 @@ const MAX_CHUNK_B64 = 1536 * 1024;
 const MAX_FILE_META_LEN = Number(process.env.MAX_FILE_META_LEN || 512 * 1024);
 const MAX_GROUP_TITLE_LEN = Number(process.env.MAX_GROUP_TITLE_LEN || 200);
 const MAX_GROUP_AVATAR_LEN = Number(process.env.MAX_GROUP_AVATAR_LEN || 512 * 1024);
+const MAX_GROUP_FILE_META_LEN = Number(process.env.MAX_GROUP_FILE_META_LEN || 256 * 1024);
+const MAX_GROUP_FILE_CAPTION_LEN = Number(process.env.MAX_GROUP_FILE_CAPTION_LEN || 16 * 1024);
 const MAX_GROUP_MEMBERS = Number(process.env.MAX_GROUP_MEMBERS || 500);
 const MAX_GROUP_MSG_ID_LEN = 200;
 const MAX_GROUP_TOKEN_LEN = 256;
@@ -171,6 +173,23 @@ db.exec(`
     PRIMARY KEY (token, user_id)
   );
   CREATE INDEX IF NOT EXISTS idx_group_join_requests_group ON group_join_requests (group_id, status);
+
+  CREATE TABLE IF NOT EXISTS group_file_headers (
+    file_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, sender_id TEXT NOT NULL, msg_id TEXT NOT NULL,
+    name TEXT NOT NULL, size INTEGER NOT NULL, mime_type TEXT NOT NULL, total_chunks INTEGER NOT NULL,
+    caption TEXT DEFAULT '', kind TEXT DEFAULT 'file', ts INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    completed_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_group_file_headers_group ON group_file_headers (group_id, created_at);
+  CREATE TABLE IF NOT EXISTS group_file_chunks (
+    file_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY (file_id, chunk_index)
+  );
+  CREATE INDEX IF NOT EXISTS idx_group_file_chunks_file ON group_file_chunks (file_id);
+  CREATE TABLE IF NOT EXISTS group_file_events (
+    group_id TEXT NOT NULL, file_id TEXT NOT NULL, recipient_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, file_id, recipient_id)
+  );
 `);
 
 // Миграции для существующих БД (колонки, добавленные после первого релиза).
@@ -240,6 +259,11 @@ const stmtDeleteChunks   = db.prepare(`DELETE FROM file_chunks WHERE file_id=?`)
 const stmtDeleteHeader   = db.prepare(`DELETE FROM file_headers WHERE file_id=?`);
 const stmtPendingFiles   = db.prepare(`SELECT * FROM file_headers WHERE recipient_id=?`);
 const stmtOldFiles       = db.prepare(`SELECT file_id FROM file_headers WHERE created_at<?`);
+const stmtGroupFileHeader = db.prepare(`SELECT * FROM group_file_headers WHERE file_id=?`);
+const stmtGroupFileCount = db.prepare(`SELECT COUNT(*) AS cnt FROM group_file_chunks WHERE file_id=?`);
+const stmtGroupFileReceived = db.prepare(`SELECT chunk_index FROM group_file_chunks WHERE file_id=? ORDER BY chunk_index ASC`);
+const stmtGroupFileDeleteChunks = db.prepare(`DELETE FROM group_file_chunks WHERE file_id=?`);
+const stmtGroupFileDeleteHeader = db.prepare(`DELETE FROM group_file_headers WHERE file_id=?`);
 
 // ─── Push (FCM + совместимость с OneSignal) ──────────────────────────────────
 // Содержимое E2EE-сообщений никогда не передаётся в push. Уведомление содержит
@@ -605,12 +629,19 @@ function cleanupOldEvents() {
 function cleanupOldFiles() {
   const cutoff = Date.now() - FILE_TTL_MS;
   const old = stmtOldFiles.all(cutoff);
+  const oldGroup = db.prepare(`SELECT file_id FROM group_file_headers WHERE created_at<?`).all(cutoff);
   for (const { file_id } of old) {
     stmtDeleteChunks.run(file_id);
     stmtDeleteHeader.run(file_id);
     db.prepare(`DELETE FROM events WHERE type='file-available' AND ref_id=?`).run(file_id);
   }
-  if (old.length) console.log(`[Cleanup] removed ${old.length} old files`);
+  for (const { file_id } of oldGroup) {
+    stmtGroupFileDeleteChunks.run(file_id);
+    stmtGroupFileDeleteHeader.run(file_id);
+    db.prepare(`DELETE FROM group_file_events WHERE file_id=?`).run(file_id);
+    db.prepare(`DELETE FROM events WHERE type='group-file-available' AND ref_id LIKE ?`).run(`group-file:${file_id}:%`);
+  }
+  if (old.length || oldGroup.length) console.log(`[Cleanup] removed ${old.length} personal and ${oldGroup.length} group files`);
 }
 
 setInterval(cleanupOldEvents, 60 * 60 * 1000);
@@ -679,12 +710,12 @@ function groupMemberIds(groupId) {
 }
 function groupSnapshot(groupId) {
   const g = db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(groupId);
-  return g ? { group: sanitizedGroup(g), members: groupMemberIds(groupId) } : null;
+  return g ? { group: sanitizedGroup(g), members: db.prepare(`SELECT user_id AS userId, role, joined_at AS joinedAt FROM group_members WHERE group_id=? AND removed_at IS NULL ORDER BY joined_at ASC`).all(groupId) } : null;
 }
 // Рассылаем актуальный список участников всем (онлайн — сразу, офлайн — durable-событием).
 function broadcastGroupMembers(groupId, extraUserIds = []) {
   const snap = groupSnapshot(groupId); if (!snap) return;
-  const targets = new Set([...snap.members, ...extraUserIds]);
+  const targets = new Set([...snap.members.map(m => m.userId), ...extraUserIds]);
   for (const uid of targets) {
     groupControl(peers.get(uid), uid, 'group-members', { groupId, group: snap.group, members: snap.members }, `group-members:${groupId}:${uid}:${Date.now()}`);
   }
@@ -1146,6 +1177,88 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    // ── Групповые файлы: отдельные таблицы, plaintext сервером не разбирается ─
+    if (data.type === 'group-store-file-header') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      const fileId = String(data.fileId || ''), msgId = String(data.msgId || '');
+      const name = String(data.name || ''), caption = String(data.caption || '');
+      const size = Number(data.size), totalChunks = Number(data.totalChunks);
+      const mimeType = String(data.mimeType || 'application/octet-stream').slice(0, 120);
+      const kind = String(data.kind || 'file').slice(0, 40);
+      const valid = validGroupId(groupId) && activeGroupMember(groupId, myId) && FILE_ID_RE.test(fileId) &&
+        /^[A-Za-z0-9._:-]{1,200}$/.test(msgId) && name && Buffer.byteLength(name, 'utf8') <= MAX_GROUP_FILE_META_LEN &&
+        Buffer.byteLength(caption, 'utf8') <= MAX_GROUP_FILE_CAPTION_LEN && Number.isSafeInteger(size) && size >= 0 && size <= MAX_FILE_BYTES &&
+        Number.isInteger(totalChunks) && totalChunks >= 1 && totalChunks <= MAX_FILE_CHUNKS;
+      if (!valid) { send(ws, { type: 'group-file-header-rejected', groupId, fileId, reason: 'invalid-group-file-header' }); return; }
+      const now = Date.now();
+      try {
+        db.prepare(`INSERT INTO group_file_headers (file_id,group_id,sender_id,msg_id,name,size,mime_type,total_chunks,caption,kind,ts,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(fileId, groupId, myId, msgId, name, size, mimeType, totalChunks, caption, kind, Number(data.ts) || now, now);
+      } catch (_) {
+        const h = stmtGroupFileHeader.get(fileId);
+        if (!h || h.group_id !== groupId || h.sender_id !== myId || h.msg_id !== msgId || h.size !== size || h.total_chunks !== totalChunks) {
+          send(ws, { type: 'group-file-header-rejected', groupId, fileId, reason: 'file-id-conflict' }); return;
+        }
+      }
+      send(ws, { type: 'group-store-file-header-ack', groupId, fileId, msgId }); return;
+    }
+
+    if (data.type === 'group-store-chunks') {
+      const groupId = String(data.groupId || '').toLowerCase().trim(), fileId = String(data.fileId || ''), chunks = data.chunks;
+      const h = stmtGroupFileHeader.get(fileId);
+      if (!h || h.group_id !== groupId || h.sender_id !== myId || !activeGroupMember(groupId, myId) || !Array.isArray(chunks) || !chunks.length || chunks.length > MAX_CHUNKS_PER_MSG) return;
+      const clean = chunks.map(c => ({ index: Number(c && c.index), data: c && c.data })).filter(c => Number.isInteger(c.index) && c.index >= 0 && c.index < h.total_chunks && typeof c.data === 'string' && c.data.length > 0 && c.data.length <= MAX_CHUNK_B64);
+      if (!clean.length) return;
+      await enqueueChunkWrite(`group:${fileId}`, async () => {
+        const tx = db.transaction(rows => { for (const r of rows) db.prepare(`INSERT OR REPLACE INTO group_file_chunks (file_id,chunk_index,data,created_at) VALUES (?,?,?,?)`).run(fileId, r.index, Buffer.from(r.data, 'base64'), Date.now()); });
+        tx(clean);
+      });
+      send(ws, { type: 'group-store-chunks-ack', groupId, fileId, receivedCount: stmtGroupFileCount.get(fileId).cnt, totalChunks: h.total_chunks }); return;
+    }
+
+    if (data.type === 'group-file-status') {
+      const groupId = String(data.groupId || '').toLowerCase().trim(), fileId = String(data.fileId || ''), h = stmtGroupFileHeader.get(fileId);
+      if (!h || h.group_id !== groupId || !activeGroupMember(groupId, myId)) { send(ws, { type: 'group-file-status', groupId, fileId, exists: false }); return; }
+      send(ws, { type: 'group-file-status', groupId, fileId, exists: true, completed: !!h.completed_at, receivedChunks: stmtGroupFileReceived.all(fileId).map(r => r.chunk_index), totalChunks: h.total_chunks }); return;
+    }
+
+    if (data.type === 'group-store-file-complete') {
+      const groupId = String(data.groupId || '').toLowerCase().trim(), fileId = String(data.fileId || ''), h = stmtGroupFileHeader.get(fileId);
+      if (!h || h.group_id !== groupId || h.sender_id !== myId || !activeGroupMember(groupId, myId)) return;
+      const count = stmtGroupFileCount.get(fileId).cnt;
+      if (count < h.total_chunks) { send(ws, { type: 'group-file-complete-rejected', groupId, fileId, reason: 'chunks-incomplete', receivedCount: count, totalChunks: h.total_chunks }); return; }
+      if (!h.completed_at) db.prepare(`UPDATE group_file_headers SET completed_at=? WHERE file_id=?`).run(Date.now(), fileId);
+      const meta = { fileId, msgId: h.msg_id, name: h.name, size: h.size, mimeType: h.mime_type, totalChunks: h.total_chunks, caption: h.caption || '', kind: h.kind || 'file', ts: h.ts };
+      const recipients = db.prepare(`SELECT user_id FROM group_members WHERE group_id=? AND removed_at IS NULL AND user_id<>?`).all(groupId, myId);
+      for (const { user_id: recipient } of recipients) {
+        db.prepare(`INSERT OR IGNORE INTO group_file_events (group_id,file_id,recipient_id,created_at) VALUES (?,?,?,?)`).run(groupId, fileId, recipient, Date.now());
+        const payload = { groupId, from: myId, ...meta }, refId = `group-file:${fileId}:${recipient}`;
+        const eventId = enqueueEvent(recipient, 'group-file-available', payload, refId), rw = peers.get(recipient);
+        if (rw && rw.readyState === WebSocket.OPEN && !rw._hidden) { send(rw, { type: 'group-file-available', ...payload, eventId }); stmtUpdateRetry.run(Date.now(), eventId); } else schedulePush(recipient, '📎 Файл', eventId);
+      }
+      send(ws, { type: 'group-file-complete', groupId, fileId, msgId: h.msg_id, totalChunks: h.total_chunks }); return;
+    }
+
+    if (data.type === 'group-fetch-file') {
+      const groupId = String(data.groupId || '').toLowerCase().trim(), fileId = String(data.fileId || ''), h = stmtGroupFileHeader.get(fileId);
+      const fromIndex = Number.isInteger(data.fromIndex) ? Math.max(0, data.fromIndex) : 0, limit = Number.isInteger(data.limit) ? Math.max(1, Math.min(16, data.limit)) : 8;
+      if (!h || h.group_id !== groupId || !h.completed_at || !activeGroupMember(groupId, myId)) { send(ws, { type: 'group-file-fetch-error', groupId, fileId, msg: 'Access denied or file not found' }); return; }
+      const rows = db.prepare(`SELECT chunk_index,data FROM group_file_chunks WHERE file_id=? AND chunk_index>=? ORDER BY chunk_index ASC LIMIT ?`).all(fileId, fromIndex, limit), chunksReady = stmtGroupFileCount.get(fileId).cnt;
+      send(ws, { type: 'group-file-chunks', groupId, fileId, from: h.sender_id, msgId: h.msg_id, totalChunks: h.total_chunks, fromIndex, chunksReady });
+      let last = fromIndex - 1;
+      for (const r of rows) { send(ws, { type: 'group-file-chunk', groupId, fileId, index: r.chunk_index, total: h.total_chunks, data: Buffer.isBuffer(r.data) ? r.data.toString('base64') : Buffer.from(r.data).toString('base64') }); last = r.chunk_index; }
+      send(ws, { type: 'group-file-end', groupId, fileId, nextIndex: rows.length ? last + 1 : fromIndex, totalChunks: h.total_chunks, chunksReady, done: (rows.length ? last + 1 : fromIndex) >= h.total_chunks }); return;
+    }
+
+    if (data.type === 'group-ack-file') {
+      const groupId = String(data.groupId || '').toLowerCase().trim(), fileId = String(data.fileId || ''), h = stmtGroupFileHeader.get(fileId);
+      if (!h || h.group_id !== groupId || !h.completed_at || !activeGroupMember(groupId, myId)) return;
+      db.prepare(`DELETE FROM events WHERE recipient_id=? AND type='group-file-available' AND ref_id=?`).run(myId, `group-file:${fileId}:${myId}`);
+      db.prepare(`DELETE FROM group_file_events WHERE group_id=? AND file_id=? AND recipient_id=?`).run(groupId, fileId, myId);
+      if (db.prepare(`SELECT COUNT(*) AS cnt FROM group_file_events WHERE file_id=?`).get(fileId).cnt === 0) { stmtGroupFileDeleteChunks.run(fileId); stmtGroupFileDeleteHeader.run(fileId); }
+      send(ws, { type: 'group-file-acknowledged', groupId, fileId }); return;
+    }
+
     // ── Группы ───────────────────────────────────────────────────────────────
     if (data.type === 'group-create') {
       const requestedId = String(data.groupId || '').toLowerCase().trim();
@@ -1177,6 +1290,9 @@ wss.on('connection', (ws, req) => {
           groupError(ws, 'group-create-failed', data.requestId); return;
         }
       }
+      // Repair legacy/idempotent rows: the creator must always remain an active owner.
+      db.prepare(`INSERT INTO group_members (group_id,user_id,role,joined_at,removed_at) VALUES (?,?, 'owner', ?, NULL) ON CONFLICT(group_id,user_id) DO UPDATE SET role='owner',removed_at=NULL WHERE group_members.user_id=?`)
+        .run(groupId, myId, now, myId);
       if (!activeGroupMember(groupId, myId)) { groupError(ws, 'not-group-member', data.requestId); return; }
       const inviteToken = permanentInvite(groupId, myId);
       const snap = groupSnapshot(groupId);
@@ -1201,7 +1317,23 @@ wss.on('connection', (ws, req) => {
     // Список всех моих групп (для восстановления списка чатов после переустановки/сбоя).
     if (data.type === 'group-list') {
       const rows = db.prepare(`SELECT g.* FROM groups g JOIN group_members m ON m.group_id=g.group_id WHERE m.user_id=? AND m.removed_at IS NULL`).all(myId);
-      send(ws, { type: 'group-list', groups: rows.map(g => ({ group: sanitizedGroup(g), members: groupMemberIds(g.group_id) })) });
+      send(ws, { type: 'group-list', groups: rows.map(g => ({ group: sanitizedGroup(g), members: db.prepare(`SELECT user_id AS userId, role, joined_at AS joinedAt FROM group_members WHERE group_id=? AND removed_at IS NULL ORDER BY joined_at ASC`).all(g.group_id) })) });
+      return;
+    }
+
+    if (data.type === 'group-update') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      const group = validGroupId(groupId) ? db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(groupId) : null;
+      if (!group || !groupAdmin(groupId, myId)) { groupError(ws, 'not-group-admin', data.requestId); return; }
+      const title = data.title === undefined ? group.title : (typeof data.title === 'string' ? data.title.trim() : '');
+      const avatar = data.avatar === undefined ? (group.avatar || '') : (typeof data.avatar === 'string' ? data.avatar : '');
+      const avatarOk = !avatar || (/^data:[^;,]+;base64,[A-Za-z0-9+/=\s]+$/.test(avatar) && Buffer.byteLength(avatar, 'utf8') <= Math.min(MAX_GROUP_AVATAR_LEN, 256 * 1024));
+      if (!title || title.length > MAX_GROUP_TITLE_LEN || !avatarOk) { groupError(ws, 'invalid-group-metadata', data.requestId); return; }
+      const now = Date.now();
+      db.prepare(`UPDATE groups SET title=?, avatar=?, updated_at=? WHERE group_id=?`).run(title, avatar, now, groupId);
+      broadcastGroupMembers(groupId);
+      const snap = groupSnapshot(groupId);
+      for (const member of snap.members) groupControl(peers.get(member.userId), member.userId, 'group-updated', { groupId, group: snap.group }, `group-updated:${groupId}:${now}:${member.userId}`);
       return;
     }
 
