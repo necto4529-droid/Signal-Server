@@ -48,6 +48,11 @@ const MAX_CHUNK_B64 = 1536 * 1024;
 // а не только исходное имя. В метаданные может входить профиль с аватаром.
 // 8 КБ было недостаточно для аватаров 480x480 и молча ломало весь upload.
 const MAX_FILE_META_LEN = Number(process.env.MAX_FILE_META_LEN || 512 * 1024);
+const MAX_GROUP_TITLE_LEN = Number(process.env.MAX_GROUP_TITLE_LEN || 200);
+const MAX_GROUP_AVATAR_LEN = Number(process.env.MAX_GROUP_AVATAR_LEN || 512 * 1024);
+const MAX_GROUP_MEMBERS = Number(process.env.MAX_GROUP_MEMBERS || 500);
+const MAX_GROUP_MSG_ID_LEN = 200;
+const MAX_GROUP_TOKEN_LEN = 256;
 const RETRY_INTERVAL_MS = 30_000;
 const PING_INTERVAL = 60_000;
 const PONG_TIMEOUT = 40_000;
@@ -58,6 +63,8 @@ function serverAudit(event, details = {}) {
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{2,39}$/;
 const FILE_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
+const GROUP_ID_RE = /^[a-z0-9][a-z0-9-]{2,63}$/;
+const GROUP_TOKEN_RE = /^[A-Za-z0-9_-]{32,256}$/;
 
 // ─── SQLite ──────────────────────────────────────────────────────────────────
 const db = new Database(DB_PATH);
@@ -122,6 +129,47 @@ db.exec(`
     updated_at   INTEGER NOT NULL,
     PRIMARY KEY (recipient_id, event_id)
   );
+
+  CREATE TABLE IF NOT EXISTS groups (
+    group_id   TEXT PRIMARY KEY,
+    owner_id   TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    avatar     TEXT NOT NULL DEFAULT '',
+    epoch      INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS group_members (
+    group_id  TEXT NOT NULL,
+    user_id   TEXT NOT NULL,
+    role      TEXT NOT NULL,
+    joined_at INTEGER NOT NULL,
+    removed_at INTEGER,
+    PRIMARY KEY (group_id, user_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id, removed_at);
+  CREATE TABLE IF NOT EXISTS group_invites (
+    token TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    usage_limit INTEGER NOT NULL,
+    uses INTEGER NOT NULL DEFAULT 0,
+    require_approval INTEGER NOT NULL DEFAULT 0,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_group_invites_group ON group_invites (group_id);
+  CREATE TABLE IF NOT EXISTS group_join_requests (
+    token TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (token, user_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_group_join_requests_group ON group_join_requests (group_id, status);
 `);
 
 // Миграции для существующих БД (колонки, добавленные после первого релиза).
@@ -355,13 +403,24 @@ function schedulePush(userId, message, eventId, delayMs = 2000) {
   if (!Number.isInteger(pushEventId) || pushEventId < 1) return;
   setTimeout(() => {
     const event = stmtGetEventById.get(pushEventId);
-    if (!event || event.recipient_id !== userId || event.delivered) {
+    if (!event || event.recipient_id !== userId) {
       serverAudit('push_suppressed_event_completed', { recipientId: userId, eventId: pushEventId });
       return;
     }
     const recipientWs = peers.get(userId);
-    if (recipientWs && recipientWs.readyState === WebSocket.OPEN && !recipientWs._hidden) {
-      serverAudit('push_suppressed_recipient_visible', { recipientId: userId, eventId: pushEventId });
+    let senderId = '';
+    try {
+      const payload = JSON.parse(event.payload || '{}');
+      senderId = String(payload.from || payload.senderId || '').toLowerCase();
+    } catch (_e) {}
+    const sameChat = recipientWs && recipientWs.readyState === WebSocket.OPEN &&
+      !recipientWs._hidden && senderId && recipientWs._activePeerId === senderId;
+    if (sameChat) {
+      serverAudit('push_suppressed_active_chat', { recipientId: userId, eventId: pushEventId, peerId: senderId });
+      return;
+    }
+    if (event.delivered && (!recipientWs || recipientWs.readyState !== WebSocket.OPEN || recipientWs._hidden)) {
+      serverAudit('push_suppressed_event_completed', { recipientId: userId, eventId: pushEventId });
       return;
     }
     sendPush(userId, message, pushEventId);
@@ -589,6 +648,40 @@ function authenticate(data) {
   return { ok: true, id, isNew: false };
 }
 
+function validGroupId(value) { return typeof value === 'string' && GROUP_ID_RE.test(value); }
+function validGroupToken(value) { return typeof value === 'string' && GROUP_TOKEN_RE.test(value); }
+function activeGroupMember(groupId, userId) {
+  return db.prepare(`SELECT * FROM group_members WHERE group_id=? AND user_id=? AND removed_at IS NULL`).get(groupId, userId);
+}
+function groupAdmin(groupId, userId) {
+  const member = activeGroupMember(groupId, userId);
+  return member && (member.role === 'admin' || member.role === 'owner') ? member : null;
+}
+function groupControl(ws, userId, type, payload = {}, refId = null) {
+  const eventId = enqueueEvent(userId, type, payload, refId);
+  send(ws, { type, ...payload, eventId });
+  stmtUpdateRetry.run(Date.now(), eventId);
+  return eventId;
+}
+function groupError(ws, reason, requestId = null) {
+  send(ws, { type: 'group-error', reason, ...(requestId ? { requestId } : {}) });
+}
+function sanitizedGroup(group) {
+  if (!group) return null;
+  return {
+    groupId: group.group_id, ownerId: group.owner_id, title: group.title,
+    avatar: group.avatar || '', epoch: group.epoch,
+    createdAt: group.created_at, updatedAt: group.updated_at
+  };
+}
+function groupInviteRow(token) {
+  return db.prepare(`SELECT * FROM group_invites WHERE token=?`).get(token);
+}
+function validInvite(invite) {
+  return !!invite && !invite.revoked && invite.expires_at > Date.now() &&
+    (invite.usage_limit <= 0 || invite.uses < invite.usage_limit);
+}
+
 // ─── Файлы ───────────────────────────────────────────────────────────────────
 const chunkQueues = new Map();
 function enqueueChunkWrite(fileId, writeFn) {
@@ -703,6 +796,7 @@ wss.on('connection', (ws, req) => {
       clearTimeout(authTimer); authTimer = null;
       ws._hidden = false;
       ws._hiddenAt = null;
+      ws._activePeerId = null;
       peers.set(myId, ws);
       send(ws, { type: 'registered', isNew: !!result.isNew });
       notifyPresence(myId, true);
@@ -793,6 +887,7 @@ wss.on('connection', (ws, req) => {
         const now = Date.now();
         ws._hidden = true;
         ws._hiddenAt = now;
+        ws._activePeerId = null;
         stmtTouchUser.run(now, myId);
         notifyPresence(myId, false, now);
       }
@@ -807,6 +902,12 @@ wss.on('connection', (ws, req) => {
         stmtTouchUser.run(now, myId);
         notifyPresence(myId, true, now);
       }
+      return;
+    }
+
+    if (data.type === 'active-chat') {
+      const peerId = data.peerId == null ? '' : String(data.peerId).toLowerCase().trim();
+      ws._activePeerId = ID_RE.test(peerId) && peerId !== myId ? peerId : null;
       return;
     }
 
@@ -1019,6 +1120,159 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    // ── Группы ───────────────────────────────────────────────────────────────
+    if (data.type === 'group-create') {
+      const requestedId = String(data.groupId || '').toLowerCase().trim();
+      const groupId = requestedId || `g-${crypto.randomBytes(16).toString('hex')}`;
+      const title = typeof data.title === 'string' ? data.title.trim() : '';
+      const avatar = typeof data.avatar === 'string' ? data.avatar : '';
+      const members = Array.isArray(data.members) ? data.members : [];
+      if (!validGroupId(groupId) || !title || title.length > MAX_GROUP_TITLE_LEN || avatar.length > MAX_GROUP_AVATAR_LEN || members.length > MAX_GROUP_MEMBERS) {
+        groupError(ws, 'invalid-group-metadata', data.requestId); return;
+      }
+      const ids = [...new Set([myId, ...members.map(x => String(x || '').toLowerCase().trim())])];
+      if (ids.length > MAX_GROUP_MEMBERS || ids.some(id => !ID_RE.test(id))) { groupError(ws, 'invalid-member-list', data.requestId); return; }
+      const now = Date.now();
+      try {
+        const tx = db.transaction(() => {
+          db.prepare(`INSERT INTO groups (group_id,owner_id,title,avatar,epoch,created_at,updated_at) VALUES (?,?,?,?,?,?,?)`)
+            .run(groupId, myId, title, avatar, now, now, now);
+          const ins = db.prepare(`INSERT INTO group_members (group_id,user_id,role,joined_at,removed_at) VALUES (?,?,?,?,NULL)`);
+          ins.run(groupId, myId, 'owner', now);
+          for (const id of ids) if (id !== myId) ins.run(groupId, id, 'member', now);
+        });
+        tx();
+      } catch (e) {
+        groupError(ws, e && e.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' ? 'group-id-in-use' : 'group-create-failed', data.requestId); return;
+      }
+      groupControl(ws, myId, 'group-created', { group: sanitizedGroup(db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(groupId)), members: ids }, `group-create:${groupId}`);
+      return;
+    }
+
+    if (data.type === 'group-invite-create') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      if (!validGroupId(groupId) || !groupAdmin(groupId, myId)) { groupError(ws, 'not-group-admin', data.requestId); return; }
+      const expiresIn = Number(data.expiresInMs || data.ttlMs || 7 * 24 * 60 * 60 * 1000);
+      const usageLimit = Number(data.usageLimit == null ? 0 : data.usageLimit);
+      if (!Number.isFinite(expiresIn) || expiresIn < 60 * 1000 || expiresIn > 90 * 24 * 60 * 60 * 1000 || !Number.isInteger(usageLimit) || usageLimit < 0 || usageLimit > 100000) { groupError(ws, 'invalid-invite-limits', data.requestId); return; }
+      const token = base64url(crypto.randomBytes(48));
+      const now = Date.now();
+      db.prepare(`INSERT INTO group_invites (token,group_id,created_by,expires_at,usage_limit,uses,require_approval,revoked,created_at) VALUES (?,?,?,?,?,0,?,0,?)`)
+        .run(token, groupId, myId, now + expiresIn, usageLimit, data.requireApproval === true ? 1 : 0, now);
+      groupControl(ws, myId, 'group-invite-created', { groupId, token, expiresAt: now + expiresIn, usageLimit, requireApproval: data.requireApproval === true }, `group-invite:${token}`);
+      return;
+    }
+
+    if (data.type === 'group-invite-preview') {
+      const token = String(data.token || '');
+      const invite = validGroupToken(token) ? groupInviteRow(token) : null;
+      const group = invite && validInvite(invite) ? db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(invite.group_id) : null;
+      if (!group) { groupError(ws, 'invalid-or-expired-invite', data.requestId); return; }
+      groupControl(ws, myId, 'group-invite-preview', { token, group: sanitizedGroup(group), expiresAt: invite.expires_at, usageLimit: invite.usage_limit, uses: invite.uses, requireApproval: !!invite.require_approval }, `group-preview:${token}:${myId}`);
+      return;
+    }
+
+    if (data.type === 'group-join') {
+      const token = String(data.token || '');
+      const invite = validGroupToken(token) ? groupInviteRow(token) : null;
+      if (!validInvite(invite)) { groupError(ws, 'invalid-or-expired-invite', data.requestId); return; }
+      if (activeGroupMember(invite.group_id, myId)) { groupError(ws, 'already-member', data.requestId); return; }
+      const now = Date.now();
+      if (invite.require_approval) {
+        db.prepare(`INSERT INTO group_join_requests (token,group_id,user_id,status,created_at,updated_at) VALUES (?,?,?,'pending',?,?) ON CONFLICT(token,user_id) DO UPDATE SET status='pending',updated_at=?`)
+          .run(token, invite.group_id, myId, now, now, now);
+        const admins = db.prepare(`SELECT user_id FROM group_members WHERE group_id=? AND removed_at IS NULL AND role IN ('owner','admin')`).all(invite.group_id);
+        const requestPayload = { groupId: invite.group_id, token, userId: myId, status: 'pending' };
+        for (const admin of admins) groupControl(peers.get(admin.user_id), admin.user_id, 'group-join-requested', requestPayload, `group-request:${token}:${myId}:${admin.user_id}`);
+        groupControl(ws, myId, 'group-join-requested', requestPayload, `group-requested:${token}:${myId}`);
+        return;
+      }
+      const joined = db.transaction(() => {
+        const current = groupInviteRow(token);
+        if (!validInvite(current)) return false;
+        db.prepare(`INSERT INTO group_members (group_id,user_id,role,joined_at,removed_at) VALUES (?,?, 'member', ?, NULL)`).run(current.group_id, myId, now);
+        db.prepare(`UPDATE group_invites SET uses=uses+1 WHERE token=?`).run(token);
+        return true;
+      })();
+      if (!joined) { groupError(ws, 'invite-limit-reached', data.requestId); return; }
+      groupControl(ws, myId, 'group-joined', { groupId: invite.group_id, role: 'member' }, `group-joined:${invite.group_id}:${myId}`);
+      const joinedGroup = db.prepare(`SELECT owner_id FROM groups WHERE group_id=?`).get(invite.group_id);
+      if (joinedGroup && joinedGroup.owner_id) {
+        const ownerWs = peers.get(joinedGroup.owner_id);
+        groupControl(ownerWs, joinedGroup.owner_id, 'group-member-joined', { groupId: invite.group_id, userId: myId }, `group-member-joined:${invite.group_id}:${myId}`);
+      }
+      return;
+    }
+
+    if (data.type === 'group-join-approve' || data.type === 'group-join-reject') {
+      const token = String(data.token || ''), userId = String(data.userId || '').toLowerCase().trim();
+      const request = validGroupToken(token) && ID_RE.test(userId) ? db.prepare(`SELECT * FROM group_join_requests WHERE token=? AND user_id=?`).get(token, userId) : null;
+      if (!request || request.status !== 'pending' || !groupAdmin(request.group_id, myId)) { groupError(ws, 'invalid-join-request', data.requestId); return; }
+      const approve = data.type === 'group-join-approve';
+      const now = Date.now();
+      if (!approve) db.prepare(`UPDATE group_join_requests SET status='rejected',updated_at=? WHERE token=? AND user_id=?`).run(now, token, userId);
+      else {
+        const ok = db.transaction(() => {
+          const invite = groupInviteRow(token);
+          if (!validInvite(invite)) return false;
+          db.prepare(`INSERT OR REPLACE INTO group_members (group_id,user_id,role,joined_at,removed_at) VALUES (?,?, 'member', ?, NULL)`).run(request.group_id, userId, now);
+          db.prepare(`UPDATE group_invites SET uses=uses+1 WHERE token=?`).run(token);
+          db.prepare(`UPDATE group_join_requests SET status='approved',updated_at=? WHERE token=? AND user_id=?`).run(now, token, userId);
+          return true;
+        })();
+        if (!ok) { groupError(ws, 'invite-limit-reached', data.requestId); return; }
+      }
+      const resultPayload = { groupId: request.group_id, token, userId, status: approve ? 'approved' : 'rejected' };
+      groupControl(ws, myId, approve ? 'group-join-approved' : 'group-join-rejected', resultPayload, `group-decision:${token}:${userId}`);
+      const targetWs = peers.get(userId);
+      if (targetWs) groupControl(targetWs, userId, approve ? 'group-join-approved' : 'group-join-rejected', resultPayload, `group-decision:${token}:${userId}:user`);
+      return;
+    }
+
+    if (data.type === 'group-member-remove') {
+      const groupId = String(data.groupId || '').toLowerCase().trim(), userId = String(data.userId || '').toLowerCase().trim();
+      const group = validGroupId(groupId) ? db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(groupId) : null;
+      if (!group || !groupAdmin(groupId, myId) || !ID_RE.test(userId) || userId === group.owner_id || !activeGroupMember(groupId, userId)) { groupError(ws, 'cannot-remove-member', data.requestId); return; }
+      db.prepare(`UPDATE group_members SET removed_at=? WHERE group_id=? AND user_id=? AND removed_at IS NULL`).run(Date.now(), groupId, userId);
+      const payload = { groupId, userId, removedBy: myId };
+      groupControl(ws, myId, 'group-member-removed', payload, `group-remove:${groupId}:${userId}`);
+      const targetWs = peers.get(userId);
+      if (targetWs) groupControl(targetWs, userId, 'group-member-removed', payload, `group-remove:${groupId}:${userId}:user`);
+      return;
+    }
+
+    if (data.type === 'group-members') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      if (!validGroupId(groupId) || !activeGroupMember(groupId, myId)) { groupError(ws, 'not-group-member', data.requestId); return; }
+      const members = db.prepare(`SELECT user_id AS userId, role, joined_at AS joinedAt FROM group_members WHERE group_id=? AND removed_at IS NULL ORDER BY joined_at ASC`).all(groupId);
+      groupControl(ws, myId, 'group-members', { groupId, members }, `group-members:${groupId}:${myId}`);
+      return;
+    }
+
+    if (data.type === 'group-send-msg') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      const msgId = String(data.msgId || '');
+      const payload = data.payload;
+      if (!validGroupId(groupId) || !activeGroupMember(groupId, myId)) { send(ws, { type: 'group-msg-rejected', groupId, msgId, reason: 'not-group-member' }); return; }
+      if (!msgId || msgId.length > MAX_GROUP_MSG_ID_LEN || !/^[A-Za-z0-9._:-]+$/.test(msgId)) { send(ws, { type: 'group-msg-rejected', groupId, msgId, reason: 'bad-msg-id' }); return; }
+      if (typeof payload !== 'string' || !payload.length || payload.length > MAX_PAYLOAD - 2048) { send(ws, { type: 'group-msg-rejected', groupId, msgId, reason: 'payload-too-large' }); return; }
+      const members = db.prepare(`SELECT user_id FROM group_members WHERE group_id=? AND removed_at IS NULL AND user_id<>?`).all(groupId, myId);
+      const accepted = [];
+      for (const { user_id: recipient } of members) {
+        const refId = `${groupId}:${msgId}:${recipient}`;
+        const eventId = enqueueEvent(recipient, 'incoming-group-msg', { groupId, from: myId, msgId, payload }, refId);
+        accepted.push({ recipient, eventId });
+        const recipientWs = peers.get(recipient);
+        if (recipientWs && recipientWs.readyState === WebSocket.OPEN && !recipientWs._hidden) {
+          send(recipientWs, { type: 'incoming-group-msg', groupId, from: myId, msgId, payload, eventId });
+          stmtUpdateRetry.run(Date.now(), eventId);
+        } else schedulePush(recipient, `💬 ${myId}`, eventId);
+      }
+      const eventId = groupControl(ws, myId, 'msg-accepted-group', { groupId, msgId, ts: Date.now(), recipients: accepted.map(x => x.recipient) }, `group-accepted:${groupId}:${myId}:${msgId}`);
+      serverAudit('group_msg_accepted', { groupId, msgId, from: myId, recipients: accepted.length, eventId });
+      return;
+    }
+
     // ── Сообщения ───────────────────────────────────────────────────────────
     if (data.type === 'send-msg') {
       const target = String(data.target || '').toLowerCase();
@@ -1058,6 +1312,9 @@ wss.on('connection', (ws, req) => {
         } else {
           schedulePush(target, `💬 ${myId}`, eventId);
         }
+      }
+      if (!silentPush && targetWs && targetWs.readyState === WebSocket.OPEN && !targetWs._hidden) {
+        schedulePush(target, `💬 ${myId}`, eventId);
       }
       serverAudit('msg_accepted', { msgId, eventId, from: myId, to: target });
       send(ws, { type: 'msg-accepted', msgId, eventId, ts: Date.now() });
