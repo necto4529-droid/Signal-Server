@@ -639,7 +639,7 @@ function cleanupOldFiles() {
     stmtGroupFileDeleteChunks.run(file_id);
     stmtGroupFileDeleteHeader.run(file_id);
     db.prepare(`DELETE FROM group_file_events WHERE file_id=?`).run(file_id);
-    db.prepare(`DELETE FROM events WHERE type='group-file-available' AND ref_id LIKE ?`).run(`group-file:${file_id}:%`);
+    db.prepare(`DELETE FROM events WHERE type IN ('group-file-available','file-available') AND ref_id LIKE ?`).run(`group-file:${file_id}:%`);
   }
   if (old.length || oldGroup.length) console.log(`[Cleanup] removed ${old.length} personal and ${oldGroup.length} group files`);
 }
@@ -1232,9 +1232,12 @@ wss.on('connection', (ws, req) => {
       const recipients = db.prepare(`SELECT user_id FROM group_members WHERE group_id=? AND removed_at IS NULL AND user_id<>?`).all(groupId, myId);
       for (const { user_id: recipient } of recipients) {
         db.prepare(`INSERT OR IGNORE INTO group_file_events (group_id,file_id,recipient_id,created_at) VALUES (?,?,?,?)`).run(groupId, fileId, recipient, Date.now());
-        const payload = { groupId, from: myId, ...meta }, refId = `group-file:${fileId}:${recipient}`;
-        const eventId = enqueueEvent(recipient, 'group-file-available', payload, refId), rw = peers.get(recipient);
-        if (rw && rw.readyState === WebSocket.OPEN && !rw._hidden) { send(rw, { type: 'group-file-available', ...payload, eventId }); stmtUpdateRetry.run(Date.now(), eventId); } else schedulePush(recipient, '📎 Файл', eventId);
+        // Уведомление о готовом файле использует общий durable-тип обычных
+        // чатов. groupId остаётся областью доступа, содержимое файла по-прежнему
+        // хранится зашифрованными чанками и сервером не расшифровывается.
+        const payload = { groupId, senderId: myId, from: myId, ...meta }, refId = `group-file:${fileId}:${recipient}`;
+        const eventId = enqueueEvent(recipient, 'file-available', payload, refId), rw = peers.get(recipient);
+        if (rw && rw.readyState === WebSocket.OPEN && !rw._hidden) { send(rw, { type: 'file-available', ...payload, eventId }); stmtUpdateRetry.run(Date.now(), eventId); } else schedulePush(recipient, '📎 Файл', eventId);
       }
       send(ws, { type: 'group-file-complete', groupId, fileId, msgId: h.msg_id, totalChunks: h.total_chunks }); return;
     }
@@ -1253,7 +1256,7 @@ wss.on('connection', (ws, req) => {
     if (data.type === 'group-ack-file') {
       const groupId = String(data.groupId || '').toLowerCase().trim(), fileId = String(data.fileId || ''), h = stmtGroupFileHeader.get(fileId);
       if (!h || h.group_id !== groupId || !h.completed_at || !activeGroupMember(groupId, myId)) return;
-      db.prepare(`DELETE FROM events WHERE recipient_id=? AND type='group-file-available' AND ref_id=?`).run(myId, `group-file:${fileId}:${myId}`);
+      db.prepare(`DELETE FROM events WHERE recipient_id=? AND type IN ('group-file-available','file-available') AND ref_id=?`).run(myId, `group-file:${fileId}:${myId}`);
       db.prepare(`DELETE FROM group_file_events WHERE group_id=? AND file_id=? AND recipient_id=?`).run(groupId, fileId, myId);
       if (db.prepare(`SELECT COUNT(*) AS cnt FROM group_file_events WHERE file_id=?`).get(fileId).cnt === 0) { stmtGroupFileDeleteChunks.run(fileId); stmtGroupFileDeleteHeader.run(fileId); }
       send(ws, { type: 'group-file-acknowledged', groupId, fileId }); return;
