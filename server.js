@@ -63,7 +63,8 @@ function serverAudit(event, details = {}) {
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{2,39}$/;
 const FILE_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
-const GROUP_ID_RE = /^[a-z0-9][a-z0-9-]{2,63}$/;
+const GROUP_ID_RE = /^[a-z0-9][a-z0-9_-]{2,63}$/;
+const PERMANENT_INVITE_EXPIRES = 253402300799000; // «вечная» ссылка группы
 const GROUP_TOKEN_RE = /^[A-Za-z0-9_-]{32,256}$/;
 
 // ─── SQLite ──────────────────────────────────────────────────────────────────
@@ -663,6 +664,31 @@ function groupControl(ws, userId, type, payload = {}, refId = null) {
   stmtUpdateRetry.run(Date.now(), eventId);
   return eventId;
 }
+// Постоянная ссылка группы: ОДНА на всю группу, одинаковая для всех участников.
+function permanentInvite(groupId, createdBy) {
+  const row = db.prepare(`SELECT * FROM group_invites WHERE group_id=? AND revoked=0 AND expires_at>=? AND usage_limit=0 AND require_approval=0 ORDER BY created_at DESC LIMIT 1`)
+    .get(groupId, PERMANENT_INVITE_EXPIRES);
+  if (row) return row.token;
+  const token = base64url(crypto.randomBytes(48));
+  db.prepare(`INSERT INTO group_invites (token,group_id,created_by,expires_at,usage_limit,uses,require_approval,revoked,created_at) VALUES (?,?,?,?,0,0,0,0,?)`)
+    .run(token, groupId, createdBy, PERMANENT_INVITE_EXPIRES, Date.now());
+  return token;
+}
+function groupMemberIds(groupId) {
+  return db.prepare(`SELECT user_id FROM group_members WHERE group_id=? AND removed_at IS NULL ORDER BY joined_at ASC`).all(groupId).map(r => r.user_id);
+}
+function groupSnapshot(groupId) {
+  const g = db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(groupId);
+  return g ? { group: sanitizedGroup(g), members: groupMemberIds(groupId) } : null;
+}
+// Рассылаем актуальный список участников всем (онлайн — сразу, офлайн — durable-событием).
+function broadcastGroupMembers(groupId, extraUserIds = []) {
+  const snap = groupSnapshot(groupId); if (!snap) return;
+  const targets = new Set([...snap.members, ...extraUserIds]);
+  for (const uid of targets) {
+    groupControl(peers.get(uid), uid, 'group-members', { groupId, group: snap.group, members: snap.members }, `group-members:${groupId}:${uid}:${Date.now()}`);
+  }
+}
 function groupError(ws, reason, requestId = null) {
   send(ws, { type: 'group-error', reason, ...(requestId ? { requestId } : {}) });
 }
@@ -1133,19 +1159,49 @@ wss.on('connection', (ws, req) => {
       const ids = [...new Set([myId, ...members.map(x => String(x || '').toLowerCase().trim())])];
       if (ids.length > MAX_GROUP_MEMBERS || ids.some(id => !ID_RE.test(id))) { groupError(ws, 'invalid-member-list', data.requestId); return; }
       const now = Date.now();
-      try {
-        const tx = db.transaction(() => {
-          db.prepare(`INSERT INTO groups (group_id,owner_id,title,avatar,epoch,created_at,updated_at) VALUES (?,?,?,?,?,?,?)`)
-            .run(groupId, myId, title, avatar, now, now, now);
-          const ins = db.prepare(`INSERT INTO group_members (group_id,user_id,role,joined_at,removed_at) VALUES (?,?,?,?,NULL)`);
-          ins.run(groupId, myId, 'owner', now);
-          for (const id of ids) if (id !== myId) ins.run(groupId, id, 'member', now);
-        });
-        tx();
-      } catch (e) {
-        groupError(ws, e && e.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' ? 'group-id-in-use' : 'group-create-failed', data.requestId); return;
+      const existing = db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(groupId);
+      if (existing) {
+        // Повторная отправка (клиент мог не получить ответ) — идемпотентно, но только для владельца.
+        if (existing.owner_id !== myId) { groupError(ws, 'group-id-in-use', data.requestId); return; }
+      } else {
+        try {
+          const tx = db.transaction(() => {
+            db.prepare(`INSERT INTO groups (group_id,owner_id,title,avatar,epoch,created_at,updated_at) VALUES (?,?,?,?,?,?,?)`)
+              .run(groupId, myId, title, avatar, now, now, now);
+            const ins = db.prepare(`INSERT INTO group_members (group_id,user_id,role,joined_at,removed_at) VALUES (?,?,?,?,NULL)`);
+            ins.run(groupId, myId, 'owner', now);
+            for (const id of ids) if (id !== myId) ins.run(groupId, id, 'member', now);
+          });
+          tx();
+        } catch (e) {
+          groupError(ws, 'group-create-failed', data.requestId); return;
+        }
       }
-      groupControl(ws, myId, 'group-created', { group: sanitizedGroup(db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(groupId)), members: ids }, `group-create:${groupId}`);
+      if (!activeGroupMember(groupId, myId)) { groupError(ws, 'not-group-member', data.requestId); return; }
+      const inviteToken = permanentInvite(groupId, myId);
+      const snap = groupSnapshot(groupId);
+      groupControl(ws, myId, 'group-created', { group: snap.group, members: snap.members, inviteToken }, `group-create:${groupId}:${now}`);
+      return;
+    }
+
+    // Постоянная ссылка: любой участник может получить её, админ — пересоздать.
+    if (data.type === 'group-link-get') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      if (!validGroupId(groupId) || !activeGroupMember(groupId, myId)) { groupError(ws, 'not-group-member', data.requestId); return; }
+      send(ws, { type: 'group-link', groupId, token: permanentInvite(groupId, myId) });
+      return;
+    }
+    if (data.type === 'group-link-reset') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      if (!validGroupId(groupId) || !groupAdmin(groupId, myId)) { groupError(ws, 'not-group-admin', data.requestId); return; }
+      db.prepare(`UPDATE group_invites SET revoked=1 WHERE group_id=? AND expires_at>=? AND usage_limit=0`).run(groupId, PERMANENT_INVITE_EXPIRES);
+      send(ws, { type: 'group-link', groupId, token: permanentInvite(groupId, myId), reset: true });
+      return;
+    }
+    // Список всех моих групп (для восстановления списка чатов после переустановки/сбоя).
+    if (data.type === 'group-list') {
+      const rows = db.prepare(`SELECT g.* FROM groups g JOIN group_members m ON m.group_id=g.group_id WHERE m.user_id=? AND m.removed_at IS NULL`).all(myId);
+      send(ws, { type: 'group-list', groups: rows.map(g => ({ group: sanitizedGroup(g), members: groupMemberIds(g.group_id) })) });
       return;
     }
 
@@ -1176,7 +1232,11 @@ wss.on('connection', (ws, req) => {
       const token = String(data.token || '');
       const invite = validGroupToken(token) ? groupInviteRow(token) : null;
       if (!validInvite(invite)) { groupError(ws, 'invalid-or-expired-invite', data.requestId); return; }
-      if (activeGroupMember(invite.group_id, myId)) { groupError(ws, 'already-member', data.requestId); return; }
+      if (activeGroupMember(invite.group_id, myId)) {
+        const snap0 = groupSnapshot(invite.group_id);
+        groupControl(ws, myId, 'group-joined', { groupId: invite.group_id, role: activeGroupMember(invite.group_id, myId).role, group: snap0.group, members: snap0.members, already: true }, `group-joined:${invite.group_id}:${myId}:${Date.now()}`);
+        return;
+      }
       const now = Date.now();
       if (invite.require_approval) {
         db.prepare(`INSERT INTO group_join_requests (token,group_id,user_id,status,created_at,updated_at) VALUES (?,?,?,'pending',?,?) ON CONFLICT(token,user_id) DO UPDATE SET status='pending',updated_at=?`)
@@ -1190,17 +1250,14 @@ wss.on('connection', (ws, req) => {
       const joined = db.transaction(() => {
         const current = groupInviteRow(token);
         if (!validInvite(current)) return false;
-        db.prepare(`INSERT INTO group_members (group_id,user_id,role,joined_at,removed_at) VALUES (?,?, 'member', ?, NULL)`).run(current.group_id, myId, now);
+        db.prepare(`INSERT OR REPLACE INTO group_members (group_id,user_id,role,joined_at,removed_at) VALUES (?,?, 'member', ?, NULL)`).run(current.group_id, myId, now);
         db.prepare(`UPDATE group_invites SET uses=uses+1 WHERE token=?`).run(token);
         return true;
       })();
       if (!joined) { groupError(ws, 'invite-limit-reached', data.requestId); return; }
-      groupControl(ws, myId, 'group-joined', { groupId: invite.group_id, role: 'member' }, `group-joined:${invite.group_id}:${myId}`);
-      const joinedGroup = db.prepare(`SELECT owner_id FROM groups WHERE group_id=?`).get(invite.group_id);
-      if (joinedGroup && joinedGroup.owner_id) {
-        const ownerWs = peers.get(joinedGroup.owner_id);
-        groupControl(ownerWs, joinedGroup.owner_id, 'group-member-joined', { groupId: invite.group_id, userId: myId }, `group-member-joined:${invite.group_id}:${myId}`);
-      }
+      const snap = groupSnapshot(invite.group_id);
+      groupControl(ws, myId, 'group-joined', { groupId: invite.group_id, role: 'member', group: snap.group, members: snap.members }, `group-joined:${invite.group_id}:${myId}:${now}`);
+      broadcastGroupMembers(invite.group_id);
       return;
     }
 
@@ -1235,9 +1292,19 @@ wss.on('connection', (ws, req) => {
       if (!group || !groupAdmin(groupId, myId) || !ID_RE.test(userId) || userId === group.owner_id || !activeGroupMember(groupId, userId)) { groupError(ws, 'cannot-remove-member', data.requestId); return; }
       db.prepare(`UPDATE group_members SET removed_at=? WHERE group_id=? AND user_id=? AND removed_at IS NULL`).run(Date.now(), groupId, userId);
       const payload = { groupId, userId, removedBy: myId };
-      groupControl(ws, myId, 'group-member-removed', payload, `group-remove:${groupId}:${userId}`);
+      groupControl(ws, myId, 'group-member-removed', payload, `group-remove:${groupId}:${userId}:${Date.now()}`);
       const targetWs = peers.get(userId);
-      if (targetWs) groupControl(targetWs, userId, 'group-member-removed', payload, `group-remove:${groupId}:${userId}:user`);
+      if (targetWs) groupControl(targetWs, userId, 'group-member-removed', payload, `group-remove:${groupId}:${userId}:user:${Date.now()}`);
+      broadcastGroupMembers(groupId);
+      return;
+    }
+    if (data.type === 'group-leave') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      const group = validGroupId(groupId) ? db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(groupId) : null;
+      if (!group || !activeGroupMember(groupId, myId) || group.owner_id === myId) { groupError(ws, 'cannot-leave-group', data.requestId); return; }
+      db.prepare(`UPDATE group_members SET removed_at=? WHERE group_id=? AND user_id=? AND removed_at IS NULL`).run(Date.now(), groupId, myId);
+      send(ws, { type: 'group-left', groupId });
+      broadcastGroupMembers(groupId);
       return;
     }
 
