@@ -1448,6 +1448,21 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    // Сам ключ группы сервер не получает. Участник только просит владельца
+    // передать текущий epoch-ключ через обычный E2EE send-msg.
+    if (data.type === 'group-key-request') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      if (!validGroupId(groupId) || !activeGroupMember(groupId, myId)) {
+        groupError(ws, 'not-group-member', data.requestId); return;
+      }
+      const group = db.prepare(`SELECT owner_id, epoch FROM groups WHERE group_id=?`).get(groupId);
+      if (!group) { groupError(ws, 'group-not-found', data.requestId); return; }
+      groupControl(peers.get(group.owner_id), group.owner_id, 'group-key-request',
+        { groupId, userId: myId, epoch: group.epoch },
+        `group-key-request:${groupId}:${myId}:${group.epoch}`);
+      return;
+    }
+
     // Квитанция доставки: получатель сообщает отправителю, что сообщение группы получено.
     if (data.type === 'group-delivered') {
       const groupId = String(data.groupId || '').toLowerCase().trim();
@@ -1470,11 +1485,13 @@ wss.on('connection', (ws, req) => {
       const accepted = [];
       for (const { user_id: recipient } of members) {
         const refId = `${groupId}:${msgId}:${recipient}`;
-        const eventId = enqueueEvent(recipient, 'incoming-group-msg', { groupId, from: myId, msgId, payload }, refId);
+        // Используем тот же durable event type, что и в личном чате. groupId
+        // служит только маршрутизацией; opaque E2EE payload сервер не читает.
+        const eventId = enqueueEvent(recipient, 'incoming-msg', { groupId, groupScope: 'group', from: myId, msgId, payload }, refId);
         accepted.push({ recipient, eventId });
         const recipientWs = peers.get(recipient);
         if (recipientWs && recipientWs.readyState === WebSocket.OPEN && !recipientWs._hidden) {
-          send(recipientWs, { type: 'incoming-group-msg', groupId, from: myId, msgId, payload, eventId });
+          send(recipientWs, { type: 'incoming-msg', groupId, groupScope: 'group', from: myId, msgId, payload, eventId });
           stmtUpdateRetry.run(Date.now(), eventId);
         } else schedulePush(recipient, `💬 ${myId}`, eventId);
       }
