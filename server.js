@@ -1316,6 +1316,17 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    // Квитанция доставки: получатель сообщает отправителю, что сообщение группы получено.
+    if (data.type === 'group-delivered') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      const to = String(data.to || '').toLowerCase().trim();
+      const msgId = String(data.msgId || '');
+      if (!validGroupId(groupId) || !ID_RE.test(to) || to === myId || !msgId || msgId.length > MAX_GROUP_MSG_ID_LEN) return;
+      if (!activeGroupMember(groupId, myId) || !activeGroupMember(groupId, to)) return;
+      groupControl(peers.get(to), to, 'group-msg-delivered', { groupId, msgId, from: myId }, `gdel:${groupId}:${msgId}:${myId}`);
+      return;
+    }
+
     if (data.type === 'group-send-msg') {
       const groupId = String(data.groupId || '').toLowerCase().trim();
       const msgId = String(data.msgId || '');
