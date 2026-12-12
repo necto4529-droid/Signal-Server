@@ -1530,6 +1530,18 @@ wss.on('connection', (ws, req) => {
       if (!msgId || msgId.length > MAX_GROUP_MSG_ID_LEN || !/^[A-Za-z0-9._:-]+$/.test(msgId)) { send(ws, { type: 'group-msg-rejected', groupId, msgId, reason: 'bad-msg-id' }); return; }
       if (typeof payload !== 'string' || !payload.length || payload.length > MAX_PAYLOAD - 2048) { send(ws, { type: 'group-msg-rejected', groupId, msgId, reason: 'payload-too-large' }); return; }
       const members = db.prepare(`SELECT user_id FROM group_members WHERE group_id=? AND removed_at IS NULL AND user_id<>?`).all(groupId, myId);
+      const allMembers = groupMemberIds(groupId);
+      // Offline участник всё равно должен попасть в этот SQL-список: для него
+      // создаётся durable incoming-msg. Поэтому recipients=0 при группе,
+      // которая должна содержать несколько человек, означает рассинхрон
+      // состава на сервере, а не обычный offline-режим.
+      if (!members.length && allMembers.length <= 1) {
+        serverAudit('group_msg_no_recipients', { groupId, msgId, from: myId, members: allMembers });
+        const snap = groupSnapshot(groupId);
+        if (snap) send(ws, { type: 'group-members', groupId, group: snap.group, members: snap.members });
+        send(ws, { type: 'group-msg-rejected', groupId, msgId, reason: 'no-active-recipients' });
+        return;
+      }
       const accepted = [];
       for (const { user_id: recipient } of members) {
         const refId = `${groupId}:${msgId}:${recipient}`;
