@@ -415,6 +415,27 @@ async function sendFcmPush(userId, eventId = null) {
   return sentCount > 0;
 }
 
+const pendingCalls = new Map();
+const callPairs = new Map(); // кто с кем сейчас разговаривает
+function flushCalls(userId) {
+  const peer = peers.get(userId);
+  if (!peer) return;
+  for (const call of pendingCalls.values()) if (call.to === userId) for (const m of call.msgs) send(peer, m);
+}
+async function sendCallPush(userId) {
+  const devices = Array.isArray(fcmSubs[userId]) ? fcmSubs[userId] : [];
+  if (!devices.length || !FCM_PROJECT_ID || !FCM_CLIENT_EMAIL || !FCM_PRIVATE_KEY) return;
+  const accessToken = await getFcmAccessToken();
+  for (const device of devices) {
+    await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(FCM_PROJECT_ID)}/messages:send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ message: { token: device.token, notification: { title: 'K-Chat', body: '📞 Входящий звонок' }, data: { kind: 'kchat-call' },
+        android: { priority: 'high', ttl: '45s', notification: { channel_id: 'kchat_messages_v3_sound1', sound: 'custom_sound_1' } } } })
+    });
+  }
+}
+
 async function sendPush(userId, message, eventId = null) {
   const pushEventId = Number(eventId);
   if (!Number.isInteger(pushEventId) || pushEventId < 1) return;
@@ -859,6 +880,20 @@ wss.on('connection', (ws, req) => {
   const processedRequests = new Set();
 
   ws.on('message', async (raw) => {
+    // Голос звонка: пересылаем только собеседнику по принятому звонку, свой лимит, без сохранения
+    let a = null;
+    if (Buffer.isBuffer(raw) && raw.length < 8000) { try { a = decodeMessage(raw); } catch (_e) {} }
+    if (a && a.type === 'call-audio') {
+      const now = Date.now();
+      if (!ws.audioAt || now - ws.audioAt > 1000) { ws.audioAt = now; ws.audioCount = 0; }
+      if (++ws.audioCount > 30) return;
+      try {
+        const target = String(a.target || '').toLowerCase();
+        const peer = callPairs.get(myId) === target && peers.get(target);
+        if (peer && peer.bufferedAmount < 64000) send(peer, { type: 'call-audio', from: myId, callId: a.callId, payload: a.payload });
+      } catch (_e) {}
+      return;
+    }
     if (!checkRateLimit(ws)) { try { ws.close(4001, 'Rate limit exceeded'); } catch (_e) {} return; }
 
     let data;
@@ -895,6 +930,7 @@ wss.on('connection', (ws, req) => {
       ws._activePeerId = null;
       peers.set(myId, ws);
       send(ws, { type: 'registered', isNew: !!result.isNew });
+      { const callee = myId; setTimeout(() => flushCalls(callee), 1500); }
       notifyPresence(myId, true);
 
       flushEventsToUser(myId, ws);
@@ -1708,6 +1744,34 @@ wss.on('connection', (ws, req) => {
     }
 
     // Эфемерные статусы («печатает»): только тем, кто онлайн, без сохранения и push
+    if (data.type === 'call-config') {
+      const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+      if (process.env.TURN_URLS) iceServers.push({ urls: process.env.TURN_URLS.split(','), username: process.env.TURN_USER, credential: process.env.TURN_PASS });
+      send(ws, { type: 'call-config', iceServers });
+      return;
+    }
+    if (data.type === 'call-signal') {
+      const target = String(data.target || '').toLowerCase();
+      const callId = String(data.callId || '').slice(0, 64);
+      if (!target || target === myId || !callId || typeof data.payload !== 'string' || data.payload.length > 64000) return;
+      const out = { type: 'call-signal', from: myId, callId, kind: String(data.kind), payload: data.payload };
+      let call = pendingCalls.get(callId);
+      if (!call && data.kind === 'offer') {
+        call = { from: myId, to: target, msgs: [] };
+        pendingCalls.set(callId, call);
+        setTimeout(() => pendingCalls.delete(callId), 45000);
+        sendCallPush(target).catch(() => {});
+      }
+      // пока не ответили — копим offer/ICE для того, кто откроет приложение по push
+      if (call && call.from === myId && call.to === target && call.msgs.length < 60) call.msgs.push(out);
+      if (call && (data.kind === 'answer' || data.kind === 'end')) pendingCalls.delete(callId);
+      if (data.kind === 'answer') { callPairs.set(myId, target); callPairs.set(target, myId); }
+      if (data.kind === 'end' && callPairs.get(myId) === target) { callPairs.delete(myId); callPairs.delete(target); }
+      const peer = peers.get(target);
+      if (peer) send(peer, out);
+      return;
+    }
+
     if (data.type === 'group-activity') {
       const groupId = String(data.groupId || '').toLowerCase().trim();
       if (!validGroupId(groupId) || !activeGroupMember(groupId, myId)) return;
