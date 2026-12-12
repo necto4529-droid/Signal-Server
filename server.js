@@ -1585,6 +1585,18 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    // Эфемерные статусы («печатает»): только тем, кто онлайн, без сохранения и push
+    if (data.type === 'group-activity') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      if (!validGroupId(groupId) || !activeGroupMember(groupId, myId)) return;
+      if (typeof data.payload !== 'string' || data.payload.length > 2048) return;
+      for (const uid of groupMemberIds(groupId)) {
+        const target = uid !== myId && peers.get(uid);
+        if (target) send(target, { type: 'group-activity', groupId, from: myId, payload: data.payload });
+      }
+      return;
+    }
+
     if (data.type === 'group-send-msg') {
       const groupId = String(data.groupId || '').toLowerCase().trim();
       const msgId = String(data.msgId || '');
