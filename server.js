@@ -1116,6 +1116,7 @@ wss.on('connection', (ws, req) => {
       if (groupId) {
         const header = stmtGroupFileHeader.get(fileId);
         if (!header || header.group_id !== groupId || !header.completed_at || !activeGroupMember(groupId, myId)) {
+          serverAudit('group_file_fetch_rejected', { fileId, groupId, userId: myId, reason: !header ? 'not-found' : 'access-denied' });
           send(ws, { type: 'file-fetch-error', groupId, fileId, msg: 'Access denied or file not found' });
           return;
         }
@@ -1143,6 +1144,7 @@ wss.on('connection', (ws, req) => {
           lastIndex = chunk.chunk_index;
         }
         const nextIndex = rows.length ? lastIndex + 1 : fromIndex;
+        serverAudit('group_file_fetch_served', { fileId, groupId, userId: myId, fromIndex, sent: rows.length, nextIndex, totalChunks: header.total_chunks, chunksReady });
         send(ws, {
           type: 'file-data-end', fileId, groupId, nextIndex,
           totalChunks: header.total_chunks, chunksReady,
@@ -1301,6 +1303,7 @@ wss.on('connection', (ws, req) => {
       db.prepare(`DELETE FROM events WHERE recipient_id=? AND type IN ('group-file-available','file-available') AND ref_id=?`).run(myId, `group-file:${fileId}:${myId}`);
       db.prepare(`DELETE FROM group_file_events WHERE group_id=? AND file_id=? AND recipient_id=?`).run(groupId, fileId, myId);
       if (db.prepare(`SELECT COUNT(*) AS cnt FROM group_file_events WHERE file_id=?`).get(fileId).cnt === 0) { stmtGroupFileDeleteChunks.run(fileId); stmtGroupFileDeleteHeader.run(fileId); }
+      serverAudit('group_file_ack', { fileId, groupId, userId: myId, remaining: db.prepare(`SELECT COUNT(*) AS cnt FROM group_file_events WHERE file_id=?`).get(fileId).cnt });
       send(ws, { type: 'group-file-acknowledged', groupId, fileId }); return;
     }
 
