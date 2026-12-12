@@ -1481,10 +1481,71 @@ wss.on('connection', (ws, req) => {
     if (data.type === 'group-leave') {
       const groupId = String(data.groupId || '').toLowerCase().trim();
       const group = validGroupId(groupId) ? db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(groupId) : null;
-      if (!group || !activeGroupMember(groupId, myId) || group.owner_id === myId) { groupError(ws, 'cannot-leave-group', data.requestId); return; }
-      db.prepare(`UPDATE group_members SET removed_at=? WHERE group_id=? AND user_id=? AND removed_at IS NULL`).run(Date.now(), groupId, myId);
+      if (!group || !activeGroupMember(groupId, myId)) { groupError(ws, 'cannot-leave-group', data.requestId); return; }
+      const now = Date.now();
+      if (group.owner_id === myId) {
+        const successor = db.prepare(`SELECT user_id FROM group_members WHERE group_id=? AND removed_at IS NULL AND user_id<>? ORDER BY joined_at ASC LIMIT 1`).get(groupId, myId);
+        if (successor) {
+          db.transaction(() => {
+            db.prepare(`UPDATE groups SET owner_id=?,updated_at=? WHERE group_id=?`).run(successor.user_id, now, groupId);
+            db.prepare(`UPDATE group_members SET role='owner',removed_at=NULL WHERE group_id=? AND user_id=?`).run(groupId, successor.user_id);
+            db.prepare(`UPDATE group_members SET removed_at=? WHERE group_id=? AND user_id=? AND removed_at IS NULL`).run(now, groupId, myId);
+          })();
+        } else {
+          // У единственного владельца нет оставшихся участников: удаляем пустую группу.
+          db.transaction(() => {
+            db.prepare(`DELETE FROM group_invites WHERE group_id=?`).run(groupId);
+            db.prepare(`DELETE FROM group_join_requests WHERE group_id=?`).run(groupId);
+            db.prepare(`DELETE FROM group_file_chunks WHERE file_id IN (SELECT file_id FROM group_file_headers WHERE group_id=?)`).run(groupId);
+            db.prepare(`DELETE FROM group_file_events WHERE group_id=?`).run(groupId);
+            db.prepare(`DELETE FROM group_file_headers WHERE group_id=?`).run(groupId);
+            db.prepare(`DELETE FROM group_members WHERE group_id=?`).run(groupId);
+            db.prepare(`DELETE FROM groups WHERE group_id=?`).run(groupId);
+          })();
+        }
+      } else {
+        db.prepare(`UPDATE group_members SET removed_at=? WHERE group_id=? AND user_id=? AND removed_at IS NULL`).run(now, groupId, myId);
+      }
       send(ws, { type: 'group-left', groupId });
       broadcastGroupMembers(groupId);
+      return;
+    }
+
+    if (data.type === 'group-delete-for-all') {
+      const groupId = String(data.groupId || '').toLowerCase().trim();
+      const group = validGroupId(groupId) ? db.prepare(`SELECT * FROM groups WHERE group_id=?`).get(groupId) : null;
+      if (!group || !groupAdmin(groupId, myId)) { groupError(ws, 'not-group-admin', data.requestId); return; }
+      const members = groupMemberIds(groupId);
+      const notifyIds = [];
+      const now = Date.now();
+      db.transaction(() => {
+        for (const uid of members) {
+          const ref = `group-deleted:${groupId}:${uid}:${now}`;
+          const eventId = enqueueEvent(uid, 'group-deleted', { groupId, deletedBy: myId, reason: 'admin-delete' }, ref);
+          notifyIds.push(eventId);
+          const target = peers.get(uid);
+          if (target) send(target, { type: 'group-deleted', groupId, deletedBy: myId, reason: 'admin-delete', eventId });
+          stmtUpdateRetry.run(now, eventId);
+        }
+        const rows = db.prepare(`SELECT event_id,ref_id,payload FROM events WHERE recipient_id IN (${members.map(() => '?').join(',') || "''"})`).all(...members);
+        for (const row of rows) {
+          if (notifyIds.includes(row.event_id)) continue;
+          let payloadGroup=false;
+          try { payloadGroup=JSON.parse(row.payload||'{}').groupId===groupId; } catch (_e) {}
+          if (payloadGroup || String(row.ref_id||'').includes(groupId)) {
+            db.prepare(`DELETE FROM push_deliveries WHERE event_id=?`).run(row.event_id);
+            db.prepare(`DELETE FROM events WHERE event_id=?`).run(row.event_id);
+          }
+        }
+        db.prepare(`DELETE FROM group_invites WHERE group_id=?`).run(groupId);
+        db.prepare(`DELETE FROM group_join_requests WHERE group_id=?`).run(groupId);
+        db.prepare(`DELETE FROM group_file_chunks WHERE file_id IN (SELECT file_id FROM group_file_headers WHERE group_id=?)`).run(groupId);
+        db.prepare(`DELETE FROM group_file_events WHERE group_id=?`).run(groupId);
+        db.prepare(`DELETE FROM group_file_headers WHERE group_id=?`).run(groupId);
+        db.prepare(`DELETE FROM group_members WHERE group_id=?`).run(groupId);
+        db.prepare(`DELETE FROM groups WHERE group_id=?`).run(groupId);
+      })();
+      serverAudit('group_deleted_for_all', { groupId, deletedBy: myId, members: members.length });
       return;
     }
 
