@@ -194,6 +194,7 @@ db.exec(`
 
 // Миграции для существующих БД (колонки, добавленные после первого релиза).
 for (const ddl of [
+  `ALTER TABLE groups ADD COLUMN about TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE file_headers ADD COLUMN thumb TEXT DEFAULT ''`,
   `ALTER TABLE events ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE events ADD COLUMN last_retry INTEGER NOT NULL DEFAULT 0`,
@@ -726,7 +727,7 @@ function groupError(ws, reason, requestId = null) {
 function sanitizedGroup(group) {
   if (!group) return null;
   return {
-    groupId: group.group_id, ownerId: group.owner_id, title: group.title,
+    groupId: group.group_id, ownerId: group.owner_id, title: group.title, about: group.about || '',
     avatar: group.avatar || '', epoch: group.epoch,
     createdAt: group.created_at, updatedAt: group.updated_at
   };
@@ -1378,7 +1379,8 @@ wss.on('connection', (ws, req) => {
       const avatarOk = !avatar || (/^data:[^;,]+;base64,[A-Za-z0-9+/=\s]+$/.test(avatar) && Buffer.byteLength(avatar, 'utf8') <= Math.min(MAX_GROUP_AVATAR_LEN, 256 * 1024));
       if (!title || title.length > MAX_GROUP_TITLE_LEN || !avatarOk) { groupError(ws, 'invalid-group-metadata', data.requestId); return; }
       const now = Date.now();
-      db.prepare(`UPDATE groups SET title=?, avatar=?, updated_at=? WHERE group_id=?`).run(title, avatar, now, groupId);
+      if (typeof data.about === 'string') db.prepare(`UPDATE groups SET about=? WHERE group_id=?`).run(data.about.trim().slice(0, 300), groupId);
+    db.prepare(`UPDATE groups SET title=?, avatar=?, updated_at=? WHERE group_id=?`).run(title, avatar, now, groupId);
       broadcastGroupMembers(groupId);
       const snap = groupSnapshot(groupId);
       for (const member of snap.members) groupControl(peers.get(member.userId), member.userId, 'group-updated', { groupId, group: snap.group }, `group-updated:${groupId}:${now}:${member.userId}`);
