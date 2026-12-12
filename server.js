@@ -1108,27 +1108,6 @@ wss.on('connection', (ws, req) => {
       const fileId = String(data.fileId || '');
       const fromIndex = Number.isInteger(data.fromIndex) ? Math.max(0, data.fromIndex) : 0;
       const limit = Number.isInteger(data.limit) ? Math.max(1, Math.min(16, data.limit)) : 8;
-      const groupId = String(data.groupId || '').toLowerCase().trim();
-      if (groupId) {
-        const gh = stmtGroupFileHeader.get(fileId);
-        if (!gh || gh.group_id !== groupId || !gh.completed_at || !activeGroupMember(groupId, myId)) {
-          send(ws, { type: 'file-fetch-error', fileId, groupId, msg: 'Access denied or file not found' }); return;
-        }
-        const rows = db.prepare(`SELECT chunk_index, data FROM group_file_chunks WHERE file_id=? AND chunk_index>=? ORDER BY chunk_index ASC LIMIT ?`).all(fileId, fromIndex, limit);
-        const count = stmtGroupFileCount.get(fileId);
-        const chunksReady = count ? count.cnt : 0;
-        send(ws, { type: 'file-data-header', fileId, groupId, senderId: `group:${groupId}`, name: gh.name, size: gh.size, mimeType: gh.mime_type, totalChunks: gh.total_chunks, caption: gh.caption || '', ts: gh.ts, fromIndex, chunksReady });
-        let lastIndex = fromIndex - 1;
-        for (const chunk of rows) {
-          const raw = chunk.data;
-          const b64 = Buffer.isBuffer(raw) ? raw.toString('base64') : Buffer.from(raw).toString('base64');
-          send(ws, { type: 'file-data-chunk', fileId, groupId, index: chunk.chunk_index, total: gh.total_chunks, data: b64 });
-          lastIndex = chunk.chunk_index;
-        }
-        const nextIndex = rows.length ? lastIndex + 1 : fromIndex;
-        send(ws, { type: 'file-data-end', fileId, groupId, nextIndex, totalChunks: gh.total_chunks, chunksReady, done: nextIndex >= gh.total_chunks });
-        return;
-      }
       const header = stmtGetHeader.get(fileId);
       if (!header) { send(ws, { type: 'file-fetch-error', fileId, msg: 'File not found' }); return; }
       if (header.recipient_id !== myId) { send(ws, { type: 'file-fetch-error', fileId, msg: 'Access denied' }); return; }
