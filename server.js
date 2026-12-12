@@ -53,11 +53,27 @@ const MAX_GROUP_AVATAR_LEN = Number(process.env.MAX_GROUP_AVATAR_LEN || 512 * 10
 const MAX_GROUP_FILE_META_LEN = Number(process.env.MAX_GROUP_FILE_META_LEN || 256 * 1024);
 const MAX_GROUP_FILE_CAPTION_LEN = Number(process.env.MAX_GROUP_FILE_CAPTION_LEN || 16 * 1024);
 const MAX_GROUP_MEMBERS = Number(process.env.MAX_GROUP_MEMBERS || 500);
+// ─── Музыка в профиле ───────────────────────────────────────────
+const MAX_PROFILE_TRACKS = Number(process.env.MAX_PROFILE_TRACKS || 10);
+const MAX_PROFILE_TRACK_BYTES = Number(process.env.MAX_PROFILE_TRACK_BYTES || 15 * 1024 * 1024);
+const MAX_PROFILE_MUSIC_BYTES = Number(process.env.MAX_PROFILE_MUSIC_BYTES || 60 * 1024 * 1024);
+const MAX_PROFILE_MUSIC_TOTAL = Number(process.env.MAX_PROFILE_MUSIC_TOTAL || 600 * 1024 * 1024);
+const PROFILE_TRACK_CHUNK_B64 = 300 * 1024;
+const PROFILE_TRACK_GET_CHUNKS = 6;
 const MAX_GROUP_MSG_ID_LEN = 200;
 const MAX_GROUP_TOKEN_LEN = 256;
 const RETRY_INTERVAL_MS = 30_000;
 const PING_INTERVAL = 60_000;
 const PONG_TIMEOUT = 40_000;
+
+function cleanupProfileMusicOrphans() {
+  try {
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    db.prepare(`DELETE FROM profile_track_chunks WHERE (owner_id, track_id) IN (SELECT owner_id, track_id FROM profile_tracks WHERE ready=0 AND created_at<?)`).run(cutoff);
+    db.prepare(`DELETE FROM profile_tracks WHERE ready=0 AND created_at<?`).run(cutoff);
+  } catch (_e) {}
+}
+setInterval(cleanupProfileMusicOrphans, 15 * 60 * 1000).unref?.();
 
 function serverAudit(event, details = {}) {
   try { console.log('[AUDIT]', JSON.stringify({ ts: new Date().toISOString(), event, ...details })); } catch (_) {}
@@ -124,6 +140,28 @@ db.exec(`
     PRIMARY KEY (file_id, chunk_index)
   );
   CREATE INDEX IF NOT EXISTS idx_file_chunks_file ON file_chunks (file_id);
+
+  CREATE TABLE IF NOT EXISTS profile_tracks (
+    owner_id     TEXT NOT NULL,
+    track_id     TEXT NOT NULL,
+    pos          INTEGER NOT NULL DEFAULT 0,
+    title        TEXT NOT NULL DEFAULT '',
+    artist       TEXT NOT NULL DEFAULT '',
+    duration     REAL NOT NULL DEFAULT 0,
+    size         INTEGER NOT NULL,
+    mime         TEXT NOT NULL,
+    total_chunks INTEGER NOT NULL,
+    ready        INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, track_id)
+  );
+  CREATE TABLE IF NOT EXISTS profile_track_chunks (
+    owner_id    TEXT NOT NULL,
+    track_id    TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    data        TEXT NOT NULL,
+    PRIMARY KEY (owner_id, track_id, chunk_index)
+  );
 
   CREATE TABLE IF NOT EXISTS push_deliveries (
     recipient_id TEXT NOT NULL,
@@ -1363,6 +1401,90 @@ wss.on('connection', (ws, req) => {
       send(ws, { type: 'group-link', groupId, token: permanentInvite(groupId, myId), reset: true });
       return;
     }
+    // ── Музыка в профиле ────────────────────────────────────────────────
+    // Владелец хранит оригинал у себя; сервер — публичный кэш, чтобы трек
+    // можно было послушать, когда владелец не в сети. Если сервер потерял
+    // данные (перезапуск бесплатного хостинга), клиент владельца догружает
+    // недостающие треки при следующем подключении.
+    if (typeof data.type === 'string' && data.type.startsWith('pmusic-')) {
+      const t = data.type;
+      const cleanStr = (v, n) => String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, n);
+      const trackId = String(data.trackId || '');
+      const pmErr = (reason) => send(ws, { type: 'pmusic-error', trackId, reason });
+      const publicTracks = (owner) => db.prepare(`SELECT track_id AS id, title, artist, duration, size, mime, total_chunks AS chunks, pos FROM profile_tracks WHERE owner_id=? AND ready=1 ORDER BY pos ASC, created_at ASC`).all(owner);
+
+      if (t === 'pmusic-list') {
+        const userId = String(data.userId || myId).toLowerCase();
+        if (!ID_RE.test(userId)) return;
+        send(ws, { type: 'pmusic-list', userId, tracks: publicTracks(userId) });
+        return;
+      }
+      if (t === 'pmusic-put-begin') {
+        if (!FILE_ID_RE.test(trackId)) { pmErr('bad-id'); return; }
+        const size = Number(data.size), chunks = Number(data.chunks);
+        const mime = cleanStr(data.mime, 80).toLowerCase();
+        if (!Number.isFinite(size) || size <= 0 || size > MAX_PROFILE_TRACK_BYTES) { pmErr('too-large'); return; }
+        if (!Number.isInteger(chunks) || chunks < 1 || chunks > 120) { pmErr('bad-chunks'); return; }
+        if (!/^audio\/[a-z0-9.+-]+$/.test(mime)) { pmErr('bad-mime'); return; }
+        const existing = db.prepare(`SELECT 1 FROM profile_tracks WHERE owner_id=? AND track_id=?`).get(myId, trackId);
+        const mine = db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS bytes FROM profile_tracks WHERE owner_id=? AND track_id<>?`).get(myId, trackId);
+        if (!existing && mine.n >= MAX_PROFILE_TRACKS) { pmErr('too-many'); return; }
+        if (mine.bytes + size > MAX_PROFILE_MUSIC_BYTES) { pmErr('quota'); return; }
+        const all = db.prepare(`SELECT COALESCE(SUM(size),0) AS bytes FROM profile_tracks`).get();
+        if (all.bytes + size > MAX_PROFILE_MUSIC_TOTAL) { pmErr('server-full'); return; }
+        const pos = Number.isInteger(data.pos) ? data.pos : mine.n;
+        db.prepare(`DELETE FROM profile_track_chunks WHERE owner_id=? AND track_id=?`).run(myId, trackId);
+        db.prepare(`INSERT OR REPLACE INTO profile_tracks (owner_id, track_id, pos, title, artist, duration, size, mime, total_chunks, ready, created_at) VALUES (?,?,?,?,?,?,?,?,?,0,?)`)
+          .run(myId, trackId, pos, cleanStr(data.title, 120), cleanStr(data.artist, 120), Math.max(0, Math.min(Number(data.duration) || 0, 86400)), Math.floor(size), mime, chunks, Date.now());
+        send(ws, { type: 'pmusic-put-ready', trackId });
+        return;
+      }
+      if (t === 'pmusic-put-chunk') {
+        const row = db.prepare(`SELECT total_chunks AS total, ready FROM profile_tracks WHERE owner_id=? AND track_id=?`).get(myId, trackId);
+        const idx = Number(data.idx);
+        if (!row || row.ready) { pmErr('no-upload'); return; }
+        if (!Number.isInteger(idx) || idx < 0 || idx >= row.total) { pmErr('bad-index'); return; }
+        if (typeof data.data !== 'string' || !data.data.length || data.data.length > PROFILE_TRACK_CHUNK_B64) { pmErr('bad-chunk'); return; }
+        db.prepare(`INSERT OR REPLACE INTO profile_track_chunks (owner_id, track_id, chunk_index, data) VALUES (?,?,?,?)`).run(myId, trackId, idx, data.data);
+        const have = db.prepare(`SELECT COUNT(*) AS n FROM profile_track_chunks WHERE owner_id=? AND track_id=?`).get(myId, trackId).n;
+        if (have >= row.total) {
+          db.prepare(`UPDATE profile_tracks SET ready=1 WHERE owner_id=? AND track_id=?`).run(myId, trackId);
+          send(ws, { type: 'pmusic-put-done', trackId });
+        }
+        return;
+      }
+      if (t === 'pmusic-meta') {
+        db.prepare(`UPDATE profile_tracks SET title=?, artist=? WHERE owner_id=? AND track_id=?`).run(cleanStr(data.title, 120), cleanStr(data.artist, 120), myId, trackId);
+        return;
+      }
+      if (t === 'pmusic-order') {
+        const order = Array.isArray(data.order) ? data.order.slice(0, MAX_PROFILE_TRACKS * 2) : [];
+        const upd = db.prepare(`UPDATE profile_tracks SET pos=? WHERE owner_id=? AND track_id=?`);
+        db.exec('BEGIN');
+        try { order.forEach((id, i) => { if (FILE_ID_RE.test(String(id))) upd.run(i, myId, String(id)); }); db.exec('COMMIT'); }
+        catch (_e) { try { db.exec('ROLLBACK'); } catch (_e2) {} }
+        return;
+      }
+      if (t === 'pmusic-delete') {
+        if (!FILE_ID_RE.test(trackId)) return;
+        db.prepare(`DELETE FROM profile_track_chunks WHERE owner_id=? AND track_id=?`).run(myId, trackId);
+        db.prepare(`DELETE FROM profile_tracks WHERE owner_id=? AND track_id=?`).run(myId, trackId);
+        return;
+      }
+      if (t === 'pmusic-get') {
+        const owner = String(data.userId || '').toLowerCase();
+        if (!ID_RE.test(owner) || !FILE_ID_RE.test(trackId)) { pmErr('bad-id'); return; }
+        const row = db.prepare(`SELECT total_chunks AS total FROM profile_tracks WHERE owner_id=? AND track_id=? AND ready=1`).get(owner, trackId);
+        if (!row) { send(ws, { type: 'pmusic-error', trackId, userId: owner, reason: 'not-found' }); return; }
+        const from = Math.max(0, Math.floor(Number(data.from) || 0));
+        const count = Math.max(1, Math.min(PROFILE_TRACK_GET_CHUNKS, Math.floor(Number(data.count) || 1)));
+        const rows = db.prepare(`SELECT data FROM profile_track_chunks WHERE owner_id=? AND track_id=? AND chunk_index>=? AND chunk_index<? ORDER BY chunk_index ASC`).all(owner, trackId, from, from + count);
+        send(ws, { type: 'pmusic-chunks', userId: owner, trackId, from, total: row.total, chunks: rows.map(r => r.data) });
+        return;
+      }
+      return;
+    }
+
     // Список всех моих групп (для восстановления списка чатов после переустановки/сбоя).
     if (data.type === 'group-list') {
       const rows = db.prepare(`SELECT g.* FROM groups g JOIN group_members m ON m.group_id=g.group_id WHERE m.user_id=? AND m.removed_at IS NULL`).all(myId);
