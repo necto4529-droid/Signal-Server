@@ -1106,8 +1106,50 @@ wss.on('connection', (ws, req) => {
 
     if (data.type === 'fetch-file') {
       const fileId = String(data.fileId || '');
+      const groupId = String(data.groupId || '').toLowerCase().trim();
       const fromIndex = Number.isInteger(data.fromIndex) ? Math.max(0, data.fromIndex) : 0;
       const limit = Number.isInteger(data.limit) ? Math.max(1, Math.min(16, data.limit)) : 8;
+      // Группы используют отдельное хранилище и отдельную проверку членства,
+      // но формат выдачи оставляем тем же, что и в личном чате. Это позволяет
+      // клиентскому download pipeline работать одинаково, не открывая доступ
+      // к файлу пользователю вне группы.
+      if (groupId) {
+        const header = stmtGroupFileHeader.get(fileId);
+        if (!header || header.group_id !== groupId || !header.completed_at || !activeGroupMember(groupId, myId)) {
+          send(ws, { type: 'file-fetch-error', groupId, fileId, msg: 'Access denied or file not found' });
+          return;
+        }
+        const rows = db.prepare(
+          `SELECT chunk_index, data FROM group_file_chunks WHERE file_id=? AND chunk_index>=? ORDER BY chunk_index ASC LIMIT ?`
+        ).all(fileId, fromIndex, limit);
+        const cnt = stmtGroupFileCount.get(fileId);
+        const chunksReady = cnt ? cnt.cnt : 0;
+        send(ws, {
+          type: 'file-data-header', fileId, groupId,
+          senderId: header.sender_id, name: header.name, size: header.size,
+          mimeType: header.mime_type, totalChunks: header.total_chunks,
+          caption: header.caption || '', thumb: '', ts: header.ts,
+          fromIndex, chunksReady
+        });
+        let lastIndex = fromIndex - 1;
+        for (const chunk of rows) {
+          const raw = chunk.data;
+          const b64 = Buffer.isBuffer(raw)
+            ? raw.toString('base64')
+            : (raw instanceof Uint8Array
+              ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('base64')
+              : String(raw || ''));
+          send(ws, { type: 'file-data-chunk', fileId, groupId, index: chunk.chunk_index, total: header.total_chunks, data: b64 });
+          lastIndex = chunk.chunk_index;
+        }
+        const nextIndex = rows.length ? lastIndex + 1 : fromIndex;
+        send(ws, {
+          type: 'file-data-end', fileId, groupId, nextIndex,
+          totalChunks: header.total_chunks, chunksReady,
+          done: nextIndex >= header.total_chunks
+        });
+        return;
+      }
       const header = stmtGetHeader.get(fileId);
       if (!header) { send(ws, { type: 'file-fetch-error', fileId, msg: 'File not found' }); return; }
       if (header.recipient_id !== myId) { send(ws, { type: 'file-fetch-error', fileId, msg: 'Access denied' }); return; }
